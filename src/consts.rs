@@ -40,9 +40,10 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// CSRF token fetch is small and on the critical path.
 pub const TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
-/// Hard cap on a response body. A work page is far below this; anything past it
-/// is an interstitial or an attack, not content.
-pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap on a response body. Long multi-chapter works fetched with
+/// `?view_full_work=true` can exceed 4 MiB, while 16 MiB still bounds
+/// runaway or hostile responses.
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// The client's own floor between upstream requests (the server allows
 /// 300/300 s per IP; we stay far below it — ADR-0002).

@@ -121,6 +121,14 @@ pub fn read_page(
          <li><a href=\"#workskin\">Skip header</a></li></ul>",
     );
     body.push_str(&flash_notice(ctx.notice));
+    if !chapters.is_empty() && work.chapter_count > chapters.len() {
+        body.push_str(&format!(
+            "<div class=\"flash notice\">Only {} of {} chapters are cached for this work. \
+             Use <strong>Refresh from AO3</strong> to fetch the entire work.</div>",
+            chapters.len(),
+            work.chapter_count
+        ));
+    }
     if let Some(saved) = ctx.progress
         && saved.chapter_idx != ctx.current
         && !ctx.full_work
@@ -693,5 +701,32 @@ mod tests {
             "{html}"
         );
         assert!(!html.contains("action=\"/write/kudos\""), "{html}");
+    }
+
+    #[test]
+    fn read_page_warns_when_fewer_chapters_cached_than_reported() {
+        let page = PageContext::new("Test", NavSection::Home);
+        let mut work = sample_work();
+        work.chapter_count = 4;
+        let ch1 = StoredChapter {
+            idx: 1,
+            title: Some("One".into()),
+            body_html: "<p>Hello</p>".into(),
+            notes_html: None,
+            ao3_chapter_id: Some("78901".into()),
+        };
+        let partial_html = read_page(&page, &work, std::slice::from_ref(&ch1), &ctx_with(&[]));
+        assert!(
+            partial_html.contains("Only 1 of 4 chapters are cached for this work."),
+            "{partial_html}"
+        );
+        assert!(partial_html.contains("Refresh from AO3"), "{partial_html}");
+
+        work.chapter_count = 1;
+        let complete_html = read_page(&page, &work, &[ch1], &ctx_with(&[]));
+        assert!(
+            !complete_html.contains("chapters are cached for this work"),
+            "{complete_html}"
+        );
     }
 }

@@ -137,12 +137,28 @@ pub(super) async fn cache_work_html(
     // The id in our URL is authoritative: the page's links may be relative or
     // (for synthetic fixtures) point elsewhere.
     page.ao3_id = id.to_string();
+    if page.is_partial_chapters() {
+        eprintln!(
+            "work {id}: parsed {} of {} chapters from full-work response",
+            page.chapters.len(),
+            page.chapter_count
+        );
+    }
     let content_hash = sha256_hex(html.as_bytes());
     match existing {
         Some(work) if work.content_hash == content_hash => {
-            // Same bytes upstream: record the check, do not rewrite the cache.
-            state.store.touch_checked(id).await?;
-            Ok(Redirect::to(&format!("/read/{id}?checked=1")))
+            let cached_chapters = state.store.get_chapters(id).await?.len();
+            let expected_chapter_count = page.chapter_count.max(page.chapters.len());
+            if cached_chapters == page.chapters.len()
+                && work.chapter_count == expected_chapter_count
+            {
+                // Same bytes upstream: record the check, do not rewrite the cache.
+                state.store.touch_checked(id).await?;
+                Ok(Redirect::to(&format!("/read/{id}?checked=1")))
+            } else {
+                state.store.upsert_work(&page, &content_hash).await?;
+                Ok(Redirect::to(&format!("/read/{id}?updated=1")))
+            }
         }
         Some(_) => {
             state.store.upsert_work(&page, &content_hash).await?;
@@ -241,6 +257,15 @@ pub(super) async fn refresh_cached_work(state: &AppState, id: &str) -> Handled<(
     Ok(())
 }
 
+async fn not_cached_response(state: &AppState, id: &str) -> Response {
+    let page = super::page_context(state, "Not cached — AO3Instance", NavSection::Browse).await;
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        Html(render::not_cached_page(&page, id)),
+    )
+        .into_response()
+}
+
 /// `GET /works/<id>` is the AO3-shaped alias: cached works read like `/read/<id>`,
 /// uncached ones get an offline miss page with an explicit open button.
 pub(super) async fn work_alias(
@@ -249,21 +274,34 @@ pub(super) async fn work_alias(
     Query(query): Query<ReadQuery>,
 ) -> Handled<Response> {
     if state.store.get_work(&id).await?.is_none() {
-        let page =
-            super::page_context(&state, "Not cached — AO3Instance", NavSection::Browse).await;
-        return Ok((
-            axum::http::StatusCode::NOT_FOUND,
-            Html(render::not_cached_page(&page, &id)),
-        )
-            .into_response());
+        return Ok(not_cached_response(&state, &id).await);
     }
     let html = read_work(State(state), Path(id), Query(query)).await?;
     Ok(html.into_response())
 }
 
-/// `/works/<id>/chapters/<idx>` → the reader's chapter query form.
-pub(super) async fn chapter_alias(Path((id, idx)): Path<(String, i64)>) -> Redirect {
-    Redirect::to(&format!("/read/{id}?chapter={idx}"))
+/// `/works/<id>/chapters/<chapter>` → the reader's chapter query form.
+/// Accepts either an AO3 chapter record id or a 1-based chapter index.
+pub(super) async fn chapter_alias(
+    State(state): State<Arc<AppState>>,
+    Path((id, chapter_ref)): Path<(String, String)>,
+) -> Handled<Response> {
+    if state.store.get_work(&id).await?.is_none() {
+        return Ok(not_cached_response(&state, &id).await);
+    }
+    let chapters = state.store.get_chapters(&id).await?;
+    if let Some(chapter) = chapters
+        .iter()
+        .find(|chapter| chapter.ao3_chapter_id.as_deref() == Some(chapter_ref.as_str()))
+    {
+        return Ok(Redirect::to(&format!("/read/{id}?chapter={}", chapter.idx)).into_response());
+    }
+    if let Ok(idx) = chapter_ref.parse::<i64>()
+        && chapters.iter().any(|chapter| chapter.idx == idx)
+    {
+        return Ok(Redirect::to(&format!("/read/{id}?chapter={idx}")).into_response());
+    }
+    Ok(Redirect::to(&format!("/read/{id}")).into_response())
 }
 
 #[derive(Deserialize)]

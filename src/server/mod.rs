@@ -311,7 +311,7 @@ pub async fn router(config: &Config, store: Store) -> Result<Router> {
         .route("/reading", get(lists::reading))
         .route("/history", get(lists::history))
         .route("/works/{id}", get(reads::work_alias))
-        .route("/works/{id}/chapters/{idx}", get(reads::chapter_alias))
+        .route("/works/{id}/chapters/{chapter}", get(reads::chapter_alias))
         .route("/assets/ao3.css", get(stylesheet))
         .route("/assets/ui.js", get(ui_js))
         .route("/assets/reader.js", get(reader_js))

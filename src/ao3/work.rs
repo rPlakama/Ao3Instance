@@ -28,6 +28,7 @@
 //!   AO3's `userstuff` blocks. Sanitization belongs to the render layer; this
 //!   parser must not silently drop what the creator wrote.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use scraper::{ElementRef, Html, Selector};
@@ -78,6 +79,14 @@ pub struct WorkPage {
     pub comment_form_present: bool,
 }
 
+impl WorkPage {
+    /// True when AO3 reports more posted chapters than were parsed from this page
+    /// (e.g. AO3 returned a single-chapter view despite `?view_full_work=true`).
+    pub fn is_partial_chapters(&self) -> bool {
+        self.chapter_count > 1 && self.chapters.len() < self.chapter_count
+    }
+}
+
 /// One rendered chapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chapter {
@@ -111,7 +120,7 @@ pub fn parse_work_page(html: &str) -> Result<WorkPage> {
     let title = extract_title(&document, selectors)?;
     let meta = first_in_document(&document, &selectors.meta);
     let chapters = extract_chapters(&document, selectors);
-    let chapter_count = extract_chapter_count(&document, selectors, &chapters);
+    let chapter_count = extract_chapter_count(&document, meta, selectors, &chapters);
     let comment_form_present = first_in_document(&document, &selectors.comment_form).is_some();
 
     Ok(WorkPage {
@@ -170,8 +179,11 @@ struct Selectors {
     kudos: Selector,
     hits: Selector,
     bookmarks: Selector,
+    chapters_stat: Selector,
     chapters: Selector,
+    chapter_id_units: Selector,
     chapter_units: Selector,
+    nested_chapter: Selector,
     chapter_body: Selector,
     chapter_title: Selector,
     chapter_title_link: Selector,
@@ -214,12 +226,15 @@ fn build_selectors() -> Result<Selectors> {
         kudos: css("dd.kudos")?,
         hits: css("dd.hits")?,
         bookmarks: css("dd.bookmarks")?,
+        chapters_stat: css("dd.chapters")?,
         chapters: css("#chapters")?,
+        chapter_id_units: css(r#"#chapters div.chapter[id^="chapter-"]"#)?,
         chapter_units: css("#chapters > div.chapter")?,
+        nested_chapter: css(r#"div.chapter[id^="chapter-"]"#)?,
         chapter_body: css("div.userstuff")?,
         chapter_title: css("h3.title")?,
         chapter_title_link: css("a")?,
-        chapter_notes: css("div#notes blockquote")?,
+        chapter_notes: css("div#notes blockquote, div.notes.module:not(.end) blockquote")?,
         chapter_endnotes: css("div.end.notes blockquote")?,
         chapter_index_options: css("#chapter_index option")?,
         landmark_heading: css("h3.landmark")?,
@@ -234,6 +249,35 @@ fn build_selectors() -> Result<Selectors> {
 
 fn first<'a>(element: ElementRef<'a>, selector: &Selector) -> Option<ElementRef<'a>> {
     element.select(selector).next()
+}
+
+fn is_chapter_unit(element: ElementRef<'_>) -> bool {
+    element.value().name() == "div"
+        && element.value().classes().any(|class| class == "chapter")
+        && element
+            .attr("id")
+            .is_some_and(|id| id.starts_with("chapter-"))
+}
+
+fn is_inside_nested_chapter(descendant: ElementRef<'_>, owner: ElementRef<'_>) -> bool {
+    for ancestor in descendant.ancestors() {
+        if ancestor.id() == descendant.id() {
+            continue;
+        }
+        if ancestor.id() == owner.id() {
+            break;
+        }
+        if ElementRef::wrap(ancestor).is_some_and(is_chapter_unit) {
+            return true;
+        }
+    }
+    false
+}
+
+fn first_owned<'a>(owner: ElementRef<'a>, selector: &Selector) -> Option<ElementRef<'a>> {
+    owner
+        .select(selector)
+        .find(|candidate| !is_inside_nested_chapter(*candidate, owner))
 }
 
 fn first_in_document<'a>(document: &'a Html, selector: &Selector) -> Option<ElementRef<'a>> {
@@ -343,7 +387,10 @@ fn extract_chapters(document: &Html, selectors: &Selectors) -> Vec<Chapter> {
         // No chapter container: the reader shows "no chapter content found".
         return Vec::new();
     };
-    let units: Vec<ElementRef<'_>> = document.select(&selectors.chapter_units).collect();
+    let mut units: Vec<ElementRef<'_>> = document.select(&selectors.chapter_id_units).collect();
+    if units.is_empty() {
+        units = document.select(&selectors.chapter_units).collect();
+    }
     if units.is_empty() {
         // One-chapter work: `#chapters` holds the bare `div.userstuff` block.
         return first(container, &selectors.chapter_body)
@@ -357,11 +404,21 @@ fn extract_chapters(document: &Html, selectors: &Selectors) -> Vec<Chapter> {
             .into_iter()
             .collect();
     }
-    units
+    let mut parsed: Vec<Chapter> = units
         .into_iter()
         .enumerate()
         .map(|(position, unit)| parse_chapter(unit, position, selectors))
-        .collect()
+        .collect();
+    let mut seen = HashSet::new();
+    let mut max_seen = 0usize;
+    for chapter in &mut parsed {
+        if chapter.index == 0 || !seen.insert(chapter.index) {
+            chapter.index = max_seen + 1;
+            let _ = seen.insert(chapter.index);
+        }
+        max_seen = max_seen.max(chapter.index);
+    }
+    parsed
 }
 
 fn parse_chapter(unit: ElementRef<'_>, position: usize, selectors: &Selectors) -> Chapter {
@@ -369,11 +426,11 @@ fn parse_chapter(unit: ElementRef<'_>, position: usize, selectors: &Selectors) -
         index: chapter_index(unit, position, selectors),
         title: chapter_title(unit, selectors),
         ao3_id: chapter_ao3_id(unit, selectors),
-        body_html: first(unit, &selectors.chapter_body)
+        body_html: first_owned(unit, &selectors.chapter_body)
             .map(|body| body_inner_html(body, selectors))
             .unwrap_or_default(),
-        notes_html: first(unit, &selectors.chapter_notes)
-            .or_else(|| first(unit, &selectors.chapter_endnotes))
+        notes_html: first_owned(unit, &selectors.chapter_notes)
+            .or_else(|| first_owned(unit, &selectors.chapter_endnotes))
             .and_then(non_empty_inner_html),
     }
 }
@@ -389,7 +446,7 @@ fn chapter_index(unit: ElementRef<'_>, position: usize, selectors: &Selectors) -
         return number;
     }
     // Fall back to the displayed "Chapter N" header text.
-    if let Some(header) = first(unit, &selectors.chapter_title)
+    if let Some(header) = first_owned(unit, &selectors.chapter_title)
         && let Some(number) = first(header, &selectors.chapter_title_link)
             .and_then(|link| displayed_chapter_number(&collapsed_text(link)))
     {
@@ -404,7 +461,7 @@ fn displayed_chapter_number(header: &str) -> Option<usize> {
 }
 
 fn chapter_title(unit: ElementRef<'_>, selectors: &Selectors) -> Option<String> {
-    let header = first(unit, &selectors.chapter_title)?;
+    let header = first_owned(unit, &selectors.chapter_title)?;
     let full = collapsed_text(header);
     let header_text = first(header, &selectors.chapter_title_link)
         .map(|link| collapsed_text(link))
@@ -425,7 +482,7 @@ fn chapter_title(unit: ElementRef<'_>, selectors: &Selectors) -> Option<String> 
 /// `/works/<work_id>/chapters/<chapter_id>`; the chapter index `<select>` also
 /// carries the same ids but only exists for multi-chapter works.
 fn chapter_ao3_id(unit: ElementRef<'_>, selectors: &Selectors) -> Option<String> {
-    let header = first(unit, &selectors.chapter_title)?;
+    let header = first_owned(unit, &selectors.chapter_title)?;
     let link = first(header, &selectors.chapter_title_link)?;
     let href = link.value().attr("href")?;
     extract_digits_after(href, "/chapters/").map(str::to_string)
@@ -433,17 +490,28 @@ fn chapter_ao3_id(unit: ElementRef<'_>, selectors: &Selectors) -> Option<String>
 
 /// Inner HTML of a `userstuff` block without AO3's screen-reader landmark
 /// heading (`<h3 class="landmark heading">Chapter Text</h3>`), which is wrapper
-/// chrome rather than creator content.
+/// chrome rather than creator content. Also strips any nested `div.chapter`
+/// blocks caused by unclosed author tags.
 fn body_inner_html(element: ElementRef<'_>, selectors: &Selectors) -> String {
     let inner_html = element.inner_html();
     let inner = inner_html.trim();
-    if let Some(landmark) = first(element, &selectors.landmark_heading) {
+    let mut body = if let Some(landmark) = first_owned(element, &selectors.landmark_heading) {
         let landmark_html = landmark.html();
-        if let Some(body) = inner.strip_prefix(&landmark_html) {
-            return body.trim().to_string();
-        }
+        inner
+            .strip_prefix(&landmark_html)
+            .unwrap_or(inner)
+            .trim()
+            .to_string()
+    } else {
+        inner.to_string()
+    };
+    for nested in element
+        .select(&selectors.nested_chapter)
+        .filter(|nested| !is_inside_nested_chapter(*nested, element))
+    {
+        body = body.replacen(&nested.html(), "", 1);
     }
-    inner.to_string()
+    body.trim().to_string()
 }
 
 fn non_empty_inner_html(element: ElementRef<'_>) -> Option<String> {
@@ -456,17 +524,25 @@ fn non_empty_inner_html(element: ElementRef<'_>) -> Option<String> {
     }
 }
 
-fn extract_chapter_count(document: &Html, selectors: &Selectors, chapters: &[Chapter]) -> usize {
+fn extract_posted_chapters(meta: Option<ElementRef<'_>>, selectors: &Selectors) -> Option<usize> {
+    let raw = meta_value(meta, &selectors.chapters_stat)?;
+    let posted = raw.split('/').next()?.trim();
+    let count = parse_number(posted)?;
+    usize::try_from(count).ok()
+}
+
+fn extract_chapter_count(
+    document: &Html,
+    meta: Option<ElementRef<'_>>,
+    selectors: &Selectors,
+    chapters: &[Chapter],
+) -> usize {
+    let posted = extract_posted_chapters(meta, selectors).unwrap_or(0);
     let indexed = document
         .select(&selectors.chapter_index_options)
         .filter(|option| option.attr("value").is_some_and(|value| !value.is_empty()))
         .count();
-    if indexed > 0 {
-        return indexed;
-    }
-    // In an entire-work page the rendered chapter list is the count.
-    let listed = document.select(&selectors.chapter_units).count();
-    if listed > 0 { listed } else { chapters.len() }
+    posted.max(indexed).max(chapters.len())
 }
 
 fn collapsed_text(element: ElementRef<'_>) -> String {
@@ -569,5 +645,137 @@ mod tests {
             chapter.notes_html.as_deref(),
             Some("<p>End notes only.</p>")
         );
+    }
+
+    #[test]
+    fn splits_nested_chapters_caused_by_unclosed_author_divs() {
+        let html = r#"
+        <html><body>
+          <dl class="work meta group">
+            <dt class="chapters">Chapters:</dt><dd class="chapters">3/3</dd>
+          </dl>
+          <h2 class="title heading">Nested Work</h2>
+          <div id="chapters">
+            <div class="chapter" id="chapter-1">
+              <div class="chapter preface group">
+                <h3 class="title"><a href="/works/10/chapters/101">Chapter 1</a>: First</h3>
+                <div class="notes module"><h3 class="heading">Notes:</h3><blockquote class="userstuff"><p>Note 1</p></blockquote></div>
+              </div>
+              <div class="userstuff module" role="article">
+                <h3 class="landmark heading" id="work">Chapter Text</h3>
+                <div class="unclosed-one"><p>Prose 1</p>
+                <div class="chapter" id="chapter-2">
+                  <div class="chapter preface group">
+                    <h3 class="title"><a href="/works/10/chapters/102">Chapter 2</a>: Second</h3>
+                    <div class="notes module"><h3 class="heading">Notes:</h3><blockquote class="userstuff"><p>Note 2</p></blockquote></div>
+                  </div>
+                  <div class="userstuff module" role="article">
+                    <h3 class="landmark heading">Chapter Text</h3>
+                    <div class="unclosed-two"><div class="inner"><p>Prose 2</p>
+                    <div class="chapter" id="chapter-3">
+                      <div class="chapter preface group">
+                        <h3 class="title"><a href="/works/10/chapters/103">Chapter 3</a>: Third</h3>
+                      </div>
+                      <div class="userstuff module" role="article">
+                        <h3 class="landmark heading">Chapter Text</h3>
+                        <p>Prose 3</p>
+                      </div>
+                    </div>
+                    </div></div>
+                  </div>
+                </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </body></html>"#;
+
+        let parsed = parse_work_page(html).expect("nested work parses");
+        assert_eq!(parsed.chapter_count, 3);
+        assert!(!parsed.is_partial_chapters());
+        assert_eq!(parsed.chapters.len(), 3);
+
+        assert_eq!(parsed.chapters[0].index, 1);
+        assert_eq!(parsed.chapters[0].title.as_deref(), Some("First"));
+        assert_eq!(parsed.chapters[0].ao3_id.as_deref(), Some("101"));
+        assert_eq!(
+            parsed.chapters[0].notes_html.as_deref(),
+            Some("<p>Note 1</p>")
+        );
+        assert!(parsed.chapters[0].body_html.contains("Prose 1"));
+        assert!(!parsed.chapters[0].body_html.contains("Prose 2"));
+        assert!(!parsed.chapters[0].body_html.contains("Prose 3"));
+
+        assert_eq!(parsed.chapters[1].index, 2);
+        assert_eq!(parsed.chapters[1].title.as_deref(), Some("Second"));
+        assert_eq!(parsed.chapters[1].ao3_id.as_deref(), Some("102"));
+        assert_eq!(
+            parsed.chapters[1].notes_html.as_deref(),
+            Some("<p>Note 2</p>")
+        );
+        assert!(parsed.chapters[1].body_html.contains("Prose 2"));
+        assert!(!parsed.chapters[1].body_html.contains("Prose 3"));
+
+        assert_eq!(parsed.chapters[2].index, 3);
+        assert_eq!(parsed.chapters[2].title.as_deref(), Some("Third"));
+        assert_eq!(parsed.chapters[2].ao3_id.as_deref(), Some("103"));
+        assert_eq!(parsed.chapters[2].notes_html, None);
+        assert_eq!(parsed.chapters[2].body_html, "<p>Prose 3</p>");
+    }
+
+    #[test]
+    fn parses_posted_chapter_count_and_detects_partial_response() {
+        let ongoing = r#"<html><body>
+          <dl class="work meta group"><dt class="chapters">Chapters:</dt><dd class="chapters">5/?</dd></dl>
+          <h2 class="title heading">Ongoing</h2>
+          <div id="chapters">
+            <div class="chapter" id="chapter-1"><div class="userstuff"><p>1</p></div></div>
+            <div class="chapter" id="chapter-2"><div class="userstuff"><p>2</p></div></div>
+            <div class="chapter" id="chapter-3"><div class="userstuff"><p>3</p></div></div>
+            <div class="chapter" id="chapter-4"><div class="userstuff"><p>4</p></div></div>
+            <div class="chapter" id="chapter-5"><div class="userstuff"><p>5</p></div></div>
+          </div>
+        </body></html>"#;
+        let parsed_ongoing = parse_work_page(ongoing).expect("ongoing");
+        assert_eq!(parsed_ongoing.chapter_count, 5);
+        assert!(!parsed_ongoing.is_partial_chapters());
+
+        let planned = ongoing.replace("5/?", "5/10");
+        let parsed_planned = parse_work_page(&planned).expect("planned");
+        assert_eq!(parsed_planned.chapter_count, 5);
+        assert!(!parsed_planned.is_partial_chapters());
+
+        let partial = r#"<html><body>
+          <dl class="work meta group"><dt class="chapters">Chapters:</dt><dd class="chapters">1,024/1,024</dd></dl>
+          <h2 class="title heading">Partial</h2>
+          <div id="chapters">
+            <div class="chapter" id="chapter-1"><div class="userstuff"><p>Only first</p></div></div>
+          </div>
+        </body></html>"#;
+        let parsed_partial = parse_work_page(partial).expect("partial");
+        assert_eq!(parsed_partial.chapter_count, 1024);
+        assert_eq!(parsed_partial.chapters.len(), 1);
+        assert!(parsed_partial.is_partial_chapters());
+    }
+
+    #[test]
+    fn deduplicates_duplicate_chapter_indices() {
+        let html = r#"<html><body>
+          <h2 class="title heading">Duplicate Ids</h2>
+          <div id="chapters">
+            <div class="chapter" id="chapter-1">
+              <h3 class="title"><a href="/works/1/chapters/11">Chapter 1</a></h3>
+              <div class="userstuff"><p>First</p></div>
+            </div>
+            <div class="chapter" id="chapter-1">
+              <h3 class="title"><a href="/works/1/chapters/12">Chapter 1</a></h3>
+              <div class="userstuff"><p>Second</p></div>
+            </div>
+          </div>
+        </body></html>"#;
+        let parsed = parse_work_page(html).expect("duplicate chapter ids");
+        assert_eq!(parsed.chapters.len(), 2);
+        assert_eq!(parsed.chapters[0].index, 1);
+        assert_eq!(parsed.chapters[1].index, 2);
     }
 }
