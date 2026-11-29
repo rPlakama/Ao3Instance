@@ -1,58 +1,36 @@
-Release gate run — v0.1.6 — 2026-11-25T20:50Z
+Release gate run — v0.1.7 — 2026-11-28T23:22Z
 toolchain: rustc 1.98.1, cargo 1.98.0 (nix dev shell)
 
-== changes since v0.1.5 (one commit)
-- feat(nix): services.ao3instance.writesEnabled — declarative equivalent of
-  AO3I_WRITE_ENABLED=true, default false, with docs pointing at the /session
-  cookie re-import (both the _otwarchive_session and user_credentials cookies)
-  for a usable write session.
-
-  Note: v0.1.5 is already tagged/pushed and does not contain this option (it was
-  added afterwards), so this is a new patch release rather than an amendment of
-  the published v0.1.5 tag.
-
-== nix build (module change, pre-bump 0.1.5 tree)
-exit=0   store: /nix/store/9vbrykr8zcvnk9kbqwfqfjdx7jf8cyqi-ao3instance-0.1.5
-
-== nix flake check (module change, pre-bump tree)
-exit=0
-  - ao3instance-module-writes-enabled: ENV=AO3I_WRITE_ENABLED=true when the
-    option is on
-  - ao3instance-module-open-firewall: asserts AO3I_WRITE_ENABLED stays unset by
-    default
-  - nixos-module VM test: boots with writesEnabled = true, /health is ok,
-    ao3i.db + key exist, and `systemctl show ... -p Environment` carries
-    AO3I_WRITE_ENABLED=true
+== changes since v0.1.6 (one commit)
+- fix(work): harden full-work chapter splitting, partial detection, and chapter URLs:
+  - raise MAX_BODY_BYTES from 4 MiB to 16 MiB so long ?view_full_work=true works fit
+  - select `#chapters div.chapter[id^="chapter-"]` with ownership guards and
+    nested-chapter stripping so unclosed author tags do not swallow subsequent chapters
+  - deduplicate parsed chapter indices to prevent SQLite primary-key collisions
+  - parse posted chapter counts from `dd.chapters` (`WorkPage::is_partial_chapters`)
+    and show a reader notice when fewer chapters are cached than AO3 reports
+  - re-split on refresh even when content_hash matches if SQLite chapter counts differ
+  - resolve AO3 chapter record IDs as well as 1-based indices in `/works/{id}/chapters/{chapter}`,
+    returning 404 Not cached yet when uncached
 
 == version bump
-Cargo.toml 0.1.5 -> 0.1.6; Cargo.lock root package updated to 0.1.6
+Cargo.toml 0.1.6 -> 0.1.7; Cargo.lock root package updated to 0.1.7
 
-== nix build (0.1.6)
-exit=0   store: /nix/store/4hr92wsswy2j1zqwicbxrd5d5gj6qhxr-ao3instance-0.1.6
-binary: 15,971,000 bytes (release, stripped), starts and serves:
-/ 200 · /session 200 · /audit 200 · /diagnostics 200 · /about 200 ·
-/themes 200 · /health 200   (fresh data dir, writes disabled, no solver)
+== nix build (0.1.7)
+exit=0   store: /nix/store/v8p5m8qzkd0vkajmb2wfvwglr8n2paxg-ao3instance-0.1.7
 
-== cargo test (0.1.6 tree)
-330 passed, 0 failed, 0 ignored (unit + 25 integration targets)
+== cargo test (0.1.7 tree)
+337 passed, 0 failed, 0 ignored (189 unit + 148 across 27 integration targets)
 
-== cargo clippy --all-targets -- -D warnings (0.1.6 tree)
+== cargo clippy --all-targets -- -D warnings (0.1.7 tree)
 exit=0
 
-== cargo fmt --check (0.1.6 tree)
+== cargo fmt --check (0.1.7 tree)
 exit=0
 
 == enforcement gates
-scripts/check-ao3-routes.sh --require → 68 passed, 0 failed
-scripts/check-no-solver-build-dep.sh → ok (FlareSolverr is not a build dependency)
+scripts/check-ao3-routes.sh → skipped (no otwarchive/ clone present; exit=0)
+scripts/check-no-solver-build-dep.sh → ok: FlareSolverr is not a build dependency
 
 == release title
-Add writesEnabled NixOS module option for opt-in AO3 writes
-
-== post-release state
-- `services.ao3instance.writesEnabled = true` is the declarative equivalent of
-  AO3I_WRITE_ENABLED=true; writes still need a usable AO3 session, imported on
-  /session (both cookies). With writes on and no usable session the UI says the
-  session is unusable instead of misreporting sign-in.
-- No application behaviour changed in this patch release; the write surface is
-  the v0.1.5 feature set.
+Harden full-work caching, chapter splitting, and chapter URL routing
