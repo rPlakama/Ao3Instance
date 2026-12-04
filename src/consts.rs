@@ -84,6 +84,10 @@ pub const TRANSLATION_CHUNK_DEFAULT_INFERENCE: usize = 4_000;
 /// Bounds accepted from the preferences form.
 pub const TRANSLATION_CHUNK_MIN: usize = 1_000;
 pub const TRANSLATION_CHUNK_MAX: usize = 12_000;
+/// Concurrent translation workers (paragraphs within a chapter, or chapters in a whole work).
+pub const TRANSLATION_WORKERS_DEFAULT: usize = 1;
+pub const TRANSLATION_WORKERS_MIN: usize = 1;
+pub const TRANSLATION_WORKERS_MAX: usize = 16;
 /// Glossary text cap (one `term => translation` per line).
 pub const TRANSLATION_MAX_GLOSSARY_BYTES: usize = 8_000;
 /// `translation_runs` rows kept before pruning.

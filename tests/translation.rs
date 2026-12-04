@@ -210,28 +210,36 @@ async fn start_translation_lang(
     )
 }
 
-/// Polls the progress page until the job redirects, returning the reader URL.
-async fn wait_for_job(app: &App, job_path: &str) -> String {
+/// Polls `/session/translation/jobs` until the active job finishes, returning the latest job JSON.
+async fn wait_for_job_result(app: &App, expected_id_not: Option<&str>) -> serde_json::Value {
     let http = client();
     for _ in 0..200 {
         let response = http
-            .get(format!("{}{job_path}", app.root))
+            .get(format!("{}/session/translation/jobs", app.root))
             .send()
             .await
-            .expect("job page");
-        if response.status().is_redirection() {
-            return response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
-                .expect("job redirect location");
+            .expect("jobs json");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let data: serde_json::Value = response.json().await.expect("jobs payload");
+        if data["active"].is_null()
+            && let Some(latest) = data["recent"].as_array().and_then(|arr| arr.first())
+            && expected_id_not.is_none_or(|prev| latest["id"].as_str() != Some(prev))
+        {
+            return latest.clone();
         }
-        let body = response.text().await.expect("job body");
-        assert!(!body.contains("Translation failed"), "job failed: {body}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("job did not finish");
+}
+
+/// Polls `/session/translation/jobs` until done and returns the reader URL for the translated chapter.
+async fn wait_for_job(app: &App) -> String {
+    let latest = wait_for_job_result(app, None).await;
+    assert_eq!(latest["state"], "done", "job failed: {latest}");
+    let work_id = latest["work_id"].as_str().expect("work_id");
+    let chapter = latest["chapter_idx"].as_i64().expect("chapter_idx");
+    let lang = latest["target_lang"].as_str().expect("target_lang");
+    format!("/read/{work_id}?chapter={chapter}&lang={lang}&notice=translation_done")
 }
 
 fn openai_route() -> (String, Response) {
@@ -337,9 +345,12 @@ async fn openai_chapter_is_translated_cached_and_toggleable() {
 
     let (status, location) = start_translation(&app, 1).await;
     assert_eq!(status, reqwest::StatusCode::SEE_OTHER, "{location:?}");
-    let job_path = location.expect("job location");
-    assert!(job_path.starts_with("/translate/"), "{job_path}");
-    let reader = wait_for_job(&app, &job_path).await;
+    let redirect = location.expect("reader redirect");
+    assert!(
+        redirect.starts_with("/read/12345?") && redirect.contains("notice=translation_started"),
+        "{redirect}"
+    );
+    let reader = wait_for_job(&app).await;
     assert!(reader.contains("lang=pt-BR"), "{reader}");
 
     let translated = get_text(&app, &reader).await;
@@ -432,8 +443,8 @@ async fn multi_block_chapter_is_stored_and_assembled() {
         ("auto_show", "1"),
     ]);
     save_prefs(&app, &body).await;
-    let (_, location) = start_translation(&app, 1).await;
-    let reader = wait_for_job(&app, &location.expect("job")).await;
+    let (_, _location) = start_translation(&app, 1).await;
+    let reader = wait_for_job(&app).await;
     let page = get_text(&app, &reader).await;
     assert_eq!(
         page.matches(&long_translated).count(),
@@ -461,9 +472,8 @@ async fn full_work_mixes_translated_and_original_chapters() {
         ),
     )
     .await;
-    let (_, location) = start_translation(&app, 1).await;
-    let job_path = location.expect("job location");
-    let _ = wait_for_job(&app, &job_path).await;
+    let (_, _location) = start_translation(&app, 1).await;
+    let _ = wait_for_job(&app).await;
 
     let page = get_text(&app, "/read/12345?view_full_work=true&lang=pt-BR").await;
     assert!(page.contains(TRANSLATED), "{page}");
@@ -500,8 +510,8 @@ async fn google_generate_content_adapter_is_wired() {
         ),
     )
     .await;
-    let (_, location) = start_translation(&app, 1).await;
-    let reader = wait_for_job(&app, &location.expect("job")).await;
+    let (_, _location) = start_translation(&app, 1).await;
+    let reader = wait_for_job(&app).await;
     let page = get_text(&app, &reader).await;
     assert!(page.contains(TRANSLATED), "{page}");
     let requests = app.provider.requests();
@@ -533,9 +543,9 @@ async fn libretranslate_adapter_sends_html_and_the_brazilian_code() {
         ("auto_show", "1"),
     ]);
     save_prefs(&app, &body).await;
-    let (status, location) = start_translation(&app, 1).await;
+    let (status, _location) = start_translation(&app, 1).await;
     assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
-    let reader = wait_for_job(&app, &location.expect("job")).await;
+    let reader = wait_for_job(&app).await;
     let page = get_text(&app, &reader).await;
     assert!(page.contains(TRANSLATED), "{page}");
     let requests = app.provider.requests();
@@ -587,22 +597,20 @@ async fn failed_batch_is_retried_without_repeating_cached_blocks() {
     save_prefs(&app, &body).await;
 
     let (_, location) = start_translation(&app, 1).await;
-    let job_path = location.expect("job");
-    let http = client();
-    let mut failed = String::new();
-    for _ in 0..200 {
-        let response = http
-            .get(format!("{}{job_path}", app.root))
-            .send()
-            .await
-            .expect("job page");
-        failed = response.text().await.expect("body");
-        if failed.contains("Translation failed") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(failed.contains("temporary outage"), "{failed}");
+    let redirect = location.expect("reader redirect");
+    assert!(redirect.contains("translation_started"), "{redirect}");
+    let failed_job = wait_for_job_result(&app, None).await;
+    assert_eq!(failed_job["state"], "failed", "{failed_job}");
+    assert!(
+        failed_job["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("temporary outage"),
+        "{failed_job}"
+    );
+    let failed_id = failed_job["id"].as_str().expect("id").to_string();
+    let prefs_page = get_text(&app, "/session/translation").await;
+    assert!(prefs_page.contains("temporary outage"), "{prefs_page}");
     assert_eq!(
         app.store.count_translation_blocks().await.expect("count"),
         1,
@@ -610,23 +618,29 @@ async fn failed_batch_is_retried_without_repeating_cached_blocks() {
     );
 
     // Retry after the failure: only the missing batch is requested again.
-    let mut retried = None;
+    let mut retried = false;
     for _ in 0..100 {
         let (status, location) = start_translation(&app, 1).await;
         assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
         let location = location.expect("location");
-        if location.contains("busy=1")
-            || location.starts_with("/translate/") && location.contains("busy")
-        {
+        if location.contains("translation_busy") {
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;
         }
-        if location.starts_with("/translate/") {
-            retried = Some(location);
+        if location.contains("translation_started") {
+            retried = true;
             break;
         }
     }
-    let reader = wait_for_job(&app, &retried.expect("retry job")).await;
+    assert!(retried, "retry did not start");
+    let retried_job = wait_for_job_result(&app, Some(&failed_id)).await;
+    assert_eq!(retried_job["state"], "done", "{retried_job}");
+    let reader = format!(
+        "/read/{}?chapter={}&lang={}",
+        retried_job["work_id"].as_str().expect("work_id"),
+        retried_job["chapter_idx"],
+        retried_job["target_lang"].as_str().expect("lang")
+    );
     let page = get_text(&app, &reader).await;
     assert_eq!(page.matches(&long_translated).count(), 2);
     assert_eq!(
@@ -743,21 +757,12 @@ async fn provider_errors_fail_the_job_without_leaking_the_key() {
     )
     .await;
     let (_, location) = start_translation(&app, 1).await;
-    let job_path = location.expect("job");
-    let http = client();
-    let mut page = String::new();
-    for _ in 0..200 {
-        let response = http
-            .get(format!("{}{job_path}", app.root))
-            .send()
-            .await
-            .expect("job page");
-        page = response.text().await.expect("body");
-        if page.contains("Translation failed") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let redirect = location.expect("reader redirect");
+    assert!(redirect.contains("translation_started"), "{redirect}");
+    let failed_job = wait_for_job_result(&app, None).await;
+    assert_eq!(failed_job["state"], "failed", "{failed_job}");
+    let job_id = failed_job["id"].as_str().expect("id");
+    let page = get_text(&app, &format!("/translate/{job_id}")).await;
     assert!(page.contains("Translation failed"), "{page}");
     assert!(page.contains("HTTP 500"), "{page}");
     assert!(!page.contains("sk-secret-value"), "key leaked: {page}");
@@ -880,9 +885,9 @@ async fn local_engine_translates_chinese_per_paragraph_without_batch_markers() {
     let prefs_page = get_text(&app, location.as_deref().unwrap_or("/session/translation")).await;
     assert!(prefs_page.contains("Test OK in"), "{prefs_page}");
 
-    let (status, location) = start_translation_lang(&app, 1, Some("en")).await;
-    assert_eq!(status, reqwest::StatusCode::SEE_OTHER, "{location:?}");
-    let reader = wait_for_job(&app, &location.expect("job")).await;
+    let (status, _location) = start_translation_lang(&app, 1, Some("en")).await;
+    assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
+    let reader = wait_for_job(&app).await;
     let rendered = get_text(&app, &reader).await;
     assert!(
         rendered.contains("<em>Chinese</em>"),
@@ -1085,5 +1090,226 @@ async fn connect_discovers_models_for_openai_gemini_and_libretranslate() {
     assert_eq!(
         gemini_req.header("x-goog-api-key"),
         Some("ai-studio-connect-key")
+    );
+}
+
+#[tokio::test]
+async fn reader_translate_dropdown_offers_chapter_and_whole_work() {
+    let app = start_app("reader-dropdown", true, vec![openai_route()]).await;
+    seed_work(&app.store, 2).await;
+    save_prefs(
+        &app,
+        &prefs_form(
+            &format!("{}/v1", app.provider.url()),
+            "custom-openai",
+            "test-model",
+            "sk-secret-value",
+        ),
+    )
+    .await;
+
+    let reader = get_text(&app, "/read/12345").await;
+    assert!(reader.contains("Just this Chapter"), "{reader}");
+    assert!(reader.contains("Whole Work (in background)"), "{reader}");
+    assert!(
+        reader.contains("name=\"scope\" value=\"chapter\""),
+        "{reader}"
+    );
+    assert!(reader.contains("name=\"scope\" value=\"work\""), "{reader}");
+}
+
+#[tokio::test]
+async fn whole_work_translates_all_chapters_in_background_with_multiple_workers() {
+    let ch1 = "Primeira traducao longa o suficiente para passar pela validacao de tamanho.";
+    let ch2 = "Segunda traducao longa o suficiente para passar pela validacao de tamanho.";
+    let ch3 = "Terceira traducao longa o suficiente para passar pela validacao de tamanho.";
+    let provider = Server::start_sequence(vec![(
+        "POST /v1/chat/completions".to_string(),
+        vec![
+            Response::json(format!(
+                r#"{{"choices":[{{"message":{{"content":"{ch1}"}},"finish_reason":"stop"}}]}}"#
+            )),
+            Response::json(format!(
+                r#"{{"choices":[{{"message":{{"content":"{ch2}"}},"finish_reason":"stop"}}]}}"#
+            )),
+            Response::json(format!(
+                r#"{{"choices":[{{"message":{{"content":"{ch3}"}},"finish_reason":"stop"}}]}}"#
+            )),
+        ],
+    )]);
+    let app = start_app_with_provider("whole-work", true, provider).await;
+
+    let mut page = parse_work_page(
+        &std::fs::read_to_string("tests/fixtures/work_single.html").expect("fixture"),
+    )
+    .expect("fixture parses");
+    page.ao3_id = "12345".into();
+    page.language = Some("English".into());
+    page.chapter_count = 3;
+    page.chapters[0].body_html =
+        "<p>First chapter English paragraph with enough length for validation.</p>".into();
+    page.chapters[0].notes_html = None;
+    let mut second = page.chapters[0].clone();
+    second.index = 2;
+    second.title = None;
+    second.body_html =
+        "<p>Second chapter English paragraph with enough length for validation.</p>".into();
+    second.ao3_id = Some("99902".into());
+    let mut third = page.chapters[0].clone();
+    third.index = 3;
+    third.title = None;
+    third.body_html =
+        "<p>Third chapter English paragraph with enough length for validation.</p>".into();
+    third.ao3_id = Some("99903".into());
+    page.chapters.push(second);
+    page.chapters.push(third);
+    app.store.upsert_work(&page, "hash").await.expect("seed");
+
+    let prefs_body = form(&[
+        ("enabled", "1"),
+        ("target", "pt-BR"),
+        ("preset", "ollama"),
+        ("endpoint", &format!("{}/v1", app.provider.url())),
+        ("model", "maternion/hy-mt2:7b"),
+        ("chunk_chars", "4000"),
+        ("workers", "3"),
+        ("notes", "1"),
+        ("auto_show", "1"),
+    ]);
+    save_prefs(&app, &prefs_body).await;
+
+    // `/translation` redirects to `/session/translation` where the Progress segment lives.
+    let alias_resp = client()
+        .get(format!("{}/translation", app.root))
+        .send()
+        .await
+        .expect("translation alias");
+    assert_eq!(alias_resp.status(), reqwest::StatusCode::SEE_OTHER);
+    assert_eq!(
+        alias_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/session/translation")
+    );
+
+    let start_resp = client()
+        .post(format!("{}/read/12345/translate", app.root))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form(&[
+            ("chapter", "1"),
+            ("lang", "pt-BR"),
+            ("scope", "work"),
+        ]))
+        .send()
+        .await
+        .expect("start whole work");
+    assert_eq!(start_resp.status(), reqwest::StatusCode::SEE_OTHER);
+    let redirect = start_resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("redirect");
+    assert!(
+        redirect.contains("/read/12345") && redirect.contains("notice=translation_work_started"),
+        "{redirect}"
+    );
+
+    let finished = wait_for_job_result(&app, None).await;
+    assert_eq!(finished["state"], "done", "{finished}");
+    assert_eq!(finished["scope"], "work", "{finished}");
+    assert_eq!(finished["workers"], 3, "{finished}");
+    assert_eq!(finished["chapters_total"], 3, "{finished}");
+    assert_eq!(finished["chapters_done"], 3, "{finished}");
+
+    let prefs_html = get_text(&app, "/session/translation").await;
+    assert!(
+        prefs_html.contains("data-translation-jobs-panel=\"1\""),
+        "{prefs_html}"
+    );
+    assert!(
+        prefs_html.contains("Whole work (3/3 chapters)"),
+        "{prefs_html}"
+    );
+
+    let full = get_text(&app, "/read/12345?view_full_work=true&lang=pt-BR").await;
+    assert!(
+        full.contains("Primeira traducao")
+            || full.contains("Segunda traducao")
+            || full.contains("Terceira traducao"),
+        "{full}"
+    );
+    assert_eq!(app.provider.requests().len(), 3);
+    // All 3 chapters are cached (even if worker 2 finished before worker 1).
+    assert!(!full.contains("First chapter English paragraph"), "{full}");
+    assert!(!full.contains("Second chapter English paragraph"), "{full}");
+    assert!(!full.contains("Third chapter English paragraph"), "{full}");
+}
+
+#[tokio::test]
+async fn single_chapter_parallelizes_paragraphs_across_workers() {
+    let provider = Server::start(vec![(
+        "POST /v1/chat/completions".to_string(),
+        Response::json(
+            r#"{"choices":[{"message":{"content":"<p>Translated paragraph with enough length for validation check.</p>"},"finish_reason":"stop"}]}"#
+                .to_string(),
+        ),
+    )]);
+    let app = start_app_with_provider("parallel-paragraphs", true, provider).await;
+
+    let mut page = parse_work_page(
+        &std::fs::read_to_string("tests/fixtures/work_single.html").expect("fixture"),
+    )
+    .expect("fixture parses");
+    page.ao3_id = "12345".into();
+    page.language = Some("English".into());
+    page.chapter_count = 1;
+    page.chapters[0].body_html = [
+        "<p>First original paragraph with enough characters to translate cleanly.</p>",
+        "<p>Second original paragraph with enough characters to translate cleanly.</p>",
+        "<p>Third original paragraph with enough characters to translate cleanly.</p>",
+        "<p>Fourth original paragraph with enough characters to translate cleanly.</p>",
+    ]
+    .join("\n");
+    page.chapters[0].notes_html = None;
+    app.store.upsert_work(&page, "hash").await.expect("seed");
+
+    save_prefs(
+        &app,
+        &form(&[
+            ("enabled", "1"),
+            ("target", "pt-BR"),
+            ("preset", "ollama"),
+            ("endpoint", &format!("{}/v1", app.provider.url())),
+            ("model", "maternion/hy-mt2:7b"),
+            ("chunk_chars", "4000"),
+            ("workers", "4"),
+            ("notes", "1"),
+            ("auto_show", "1"),
+        ]),
+    )
+    .await;
+
+    let (status, location) = start_translation(&app, 1).await;
+    assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
+    assert!(
+        location
+            .as_deref()
+            .unwrap_or("")
+            .contains("notice=translation_started"),
+        "{location:?}"
+    );
+    let reader = wait_for_job(&app).await;
+    let rendered = get_text(&app, &reader).await;
+    assert_eq!(
+        rendered
+            .matches("Translated paragraph with enough length")
+            .count(),
+        4
+    );
+    assert_eq!(app.provider.requests().len(), 4);
+    assert_eq!(
+        app.store.count_translation_blocks().await.expect("count"),
+        4
     );
 }

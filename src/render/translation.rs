@@ -9,7 +9,7 @@ use crate::store::TranslationRunRow;
 use crate::time::format_utc;
 use crate::translate::TranslationConfig;
 use crate::translate::config::{format_glossary, host_of};
-use crate::translate::jobs::{JobState, JobStatus};
+use crate::translate::jobs::{JobScope, JobState, JobStatus};
 use crate::translate::languages::{self, Language};
 use crate::translate::presets::{EngineFamily, Protocol, TranslationPreset};
 
@@ -27,6 +27,10 @@ pub struct TranslationPrefsView<'a> {
     pub presets: &'static [TranslationPreset],
     /// Models returned by an explicit Connect (`POST /session/translation/models`).
     pub discovered_models: &'a [String],
+    /// Currently running background translation job, if any.
+    pub active_job: Option<&'a JobStatus>,
+    /// Recently finished/cancelled/failed jobs from this process.
+    pub recent_jobs: &'a [JobStatus],
     pub blocks_cached: i64,
     pub runs: &'a [TranslationRunRow],
     pub notice: Option<&'a str>,
@@ -46,11 +50,13 @@ pub fn translation_prefs_page(ctx: &PageContext, view: &TranslationPrefsView<'_>
              (<code>AO3I_TRANSLATION=off</code>). The settings below are kept, but no \
              provider will be contacted.</div>",
         );
+        body.push_str(&progress_box(view.active_job, view.recent_jobs));
         body.push_str(&status_box(view));
         body.push_str(&runs_table(view.runs));
         return layout_with_class(ctx, "dashboard preferences-translation", &body);
     }
 
+    body.push_str(&progress_box(view.active_job, view.recent_jobs));
     body.push_str(&status_box(view));
     body.push_str(&settings_form(view));
     body.push_str(&runs_table(view.runs));
@@ -63,6 +69,86 @@ pub fn translation_prefs_page(ctx: &PageContext, view: &TranslationPrefsView<'_>
          </fieldset></form>",
     );
     layout_with_class(ctx, "dashboard preferences-translation", &body)
+}
+
+fn scope_label(status: &JobStatus) -> String {
+    match status.scope {
+        JobScope::Work => format!(
+            "Whole work ({}/{} chapters)",
+            status.chapters_done, status.chapters_total
+        ),
+        JobScope::Chapter => format!("Chapter {}", status.chapter_idx),
+    }
+}
+
+fn progress_box(active: Option<&JobStatus>, recent: &[JobStatus]) -> String {
+    let running_flag = if active.is_some() { "1" } else { "0" };
+    let mut inner = String::new();
+    if let Some(job) = active {
+        let language = languages::by_code(&job.target_lang)
+            .map(|language| language.english.to_string())
+            .unwrap_or_else(|| job.target_lang.clone());
+        let percent = job.percent();
+        inner.push_str(&format!(
+            "<p class=\"meta\"><strong>Active:</strong> Work \
+             <a href=\"/read/{work}?chapter={chapter}\" data-job-work>{work}</a> · \
+             <span data-job-scope>{scope}</span> → <span data-job-lang>{language}</span> · \
+             <span data-job-engine>{engine}</span> · <span data-job-workers>{workers}</span> worker(s)</p>\
+             <p class=\"translation-progress\" role=\"progressbar\" aria-valuemin=\"0\" \
+             aria-valuemax=\"100\" aria-valuenow=\"{percent}\" data-job-progressbar>\
+             <span style=\"width:{percent}%\"></span></p>\
+             <p class=\"meta\" data-job-counts>{done} of {total} blocks translated ({percent}%).</p>\
+             <form class=\"inline\" method=\"post\" action=\"/translate/{id}/cancel\" data-job-cancel-form>\
+             <input type=\"hidden\" name=\"next\" value=\"/session/translation\">\
+             <button type=\"submit\">Cancel</button></form>",
+            work = escape(&job.work_id),
+            chapter = job.chapter_idx,
+            scope = escape(&scope_label(job)),
+            language = escape(&language),
+            engine = escape(&job.engine_label),
+            workers = job.workers,
+            percent = percent,
+            done = job.done,
+            total = job.total,
+            id = escape(&job.id),
+        ));
+    } else if let Some(last) = recent.first() {
+        let language = languages::by_code(&last.target_lang)
+            .map(|language| language.english.to_string())
+            .unwrap_or_else(|| last.target_lang.clone());
+        let outcome = match &last.state {
+            JobState::Done => format!(
+                "Completed · <a href=\"/read/{work}?chapter={chapter}&amp;lang={lang}\">Open translated work</a>",
+                work = escape(&last.work_id),
+                chapter = last.chapter_idx,
+                lang = escape(&last.target_lang),
+            ),
+            JobState::Cancelled => "Cancelled (completed blocks kept)".to_string(),
+            JobState::Failed(err) => format!("Failed: {}", escape(err)),
+            JobState::Running => "Running".to_string(),
+        };
+        inner.push_str(&format!(
+            "<p class=\"meta\"><strong>Latest:</strong> Work \
+             <a href=\"/read/{work}?chapter={chapter}\">{work}</a> · {scope} → {language} · \
+             {done}/{total} blocks · {outcome}</p>",
+            work = escape(&last.work_id),
+            chapter = last.chapter_idx,
+            scope = escape(&scope_label(last)),
+            language = escape(&language),
+            done = last.done,
+            total = last.total,
+            outcome = outcome,
+        ));
+    } else {
+        inner.push_str("<p class=\"muted\" data-job-idle>No translation running right now.</p>");
+    }
+
+    format!(
+        "<div id=\"translation_progress_panel\" class=\"listbox group translation-status \
+         translation-active\" data-translation-jobs-panel=\"1\" \
+         data-active-running=\"{running_flag}\"><h3 class=\"heading\">Progress</h3>\
+         <div class=\"index group\" data-job-body>{inner}</div></div>"
+    )
 }
 
 fn status_box(view: &TranslationPrefsView<'_>) -> String {
@@ -83,7 +169,7 @@ fn status_box(view: &TranslationPrefsView<'_>) -> String {
          <p class=\"meta\">Feature: <strong>{feature}</strong> · target <strong>{target}</strong> · \
          provider <strong>{engine}</strong></p>\
          <p class=\"meta\">Endpoint <code>{endpoint}</code> · model <code>{model}</code> · \
-         API key {configured} · cached blocks {blocks}</p>\
+         workers <strong>{workers}</strong> · API key {configured} · cached blocks {blocks}</p>\
          <p class=\"note\">The source language is the one AO3 declares for each work \
          (usually shown as “Language” on the work page); it is never guessed from the browser. \
          A work already in the target language is not translated.</p>\
@@ -104,6 +190,7 @@ fn status_box(view: &TranslationPrefsView<'_>) -> String {
         } else {
             config.model.trim()
         }),
+        workers = config.workers,
         configured = configured,
         blocks = view.blocks_cached,
     )
@@ -293,6 +380,12 @@ fn settings_form(view: &TranslationPrefsView<'_>) -> String {
          min=\"{chunk_min}\" max=\"{chunk_max}\" step=\"100\" value=\"{chunk}\">\
          <p class=\"note\">Characters of source text batched per Inference API call. \
          Local engines always translate one paragraph per request.</p></dd>\
+         <dt><label for=\"translation_workers\">Workers</label></dt>\
+         <dd><input id=\"translation_workers\" type=\"number\" name=\"workers\" \
+         min=\"{workers_min}\" max=\"{workers_max}\" step=\"1\" value=\"{workers}\">\
+         <p class=\"note\">Parallel workers (default 1). With more than 1 worker, single-chapter \
+         jobs parallelize paragraphs/batches across workers; whole-work jobs translate 1 chapter \
+         per worker.</p></dd>\
          <dt>Options</dt>\
          <dd><label class=\"check\"><input type=\"checkbox\" name=\"notes\" value=\"1\"{notes_checked}> \
          Translate chapter notes too</label>\
@@ -336,6 +429,9 @@ fn settings_form(view: &TranslationPrefsView<'_>) -> String {
         chunk_min = consts::TRANSLATION_CHUNK_MIN,
         chunk_max = consts::TRANSLATION_CHUNK_MAX,
         chunk = config.chunk_chars,
+        workers_min = consts::TRANSLATION_WORKERS_MIN,
+        workers_max = consts::TRANSLATION_WORKERS_MAX,
+        workers = config.workers,
         glossary = escape(&format_glossary(&config.glossary)),
         consent = consent,
         key_note = key_note,
@@ -386,15 +482,21 @@ pub fn translation_job_page(ctx: &PageContext, status: &JobStatus, busy: bool) -
              its progress.</div>",
         );
     }
+    let heading = match status.scope {
+        JobScope::Work => format!("Whole work → {language}"),
+        JobScope::Chapter => format!("Chapter {} → {language}", status.chapter_idx),
+    };
     body.push_str(&format!(
-        "<div class=\"listbox group\"><h3 class=\"heading\">Chapter {chapter} → {language}</h3>\
+        "<div class=\"listbox group\"><h3 class=\"heading\">{heading}</h3>\
          <div class=\"index group\">\
          <p class=\"meta\">Work <a href=\"/read/{work}?chapter={chapter}\">{work}</a> · \
-         engine {engine} · started {started}</p>",
-        chapter = status.chapter_idx,
-        language = escape(&language),
+         {scope} · {engine} · {workers} worker(s) · started {started}</p>",
+        heading = escape(&heading),
         work = escape(&status.work_id),
+        chapter = status.chapter_idx,
+        scope = escape(&scope_label(status)),
         engine = escape(&status.engine_label),
+        workers = status.workers,
         started = escape(&format_utc(status.started_at)),
     ));
     match &status.state {
@@ -453,10 +555,12 @@ fn retry_form(status: &JobStatus) -> String {
         "<form class=\"inline\" method=\"post\" action=\"/read/{work}/translate\">\
          <input type=\"hidden\" name=\"chapter\" value=\"{chapter}\">\
          <input type=\"hidden\" name=\"lang\" value=\"{lang}\">\
+         <input type=\"hidden\" name=\"scope\" value=\"{scope}\">\
          <button type=\"submit\">Try again</button></form>",
         work = escape(&status.work_id),
         chapter = status.chapter_idx,
         lang = escape(&status.target_lang),
+        scope = status.scope.key(),
     )
 }
 
@@ -498,6 +602,8 @@ mod tests {
             languages: languages::LANGUAGES,
             presets: presets::PRESETS,
             discovered_models: &[],
+            active_job: None,
+            recent_jobs: &[],
             blocks_cached: 3,
             runs,
             notice: None,
@@ -540,6 +646,7 @@ mod tests {
             "<label for=\"translation_endpoint\">Endpoint</label>",
             "<label for=\"translation_model\">Model</label>",
             "<label for=\"translation_chunk\">Text per request</label>",
+            "<label for=\"translation_workers\">Workers</label>",
         ];
         let mut prev = 0;
         for marker in order {
@@ -595,10 +702,14 @@ mod tests {
             id: "abc".into(),
             work_id: "42".into(),
             chapter_idx: 2,
+            scope: JobScope::Chapter,
+            workers: 2,
             target_lang: "pt-BR".into(),
             engine_label: "LibreTranslate".into(),
             total: 8,
             done: 2,
+            chapters_total: 1,
+            chapters_done: 0,
             state: JobState::Running,
             started_at: 1_700_000_000,
         };

@@ -44,12 +44,30 @@ impl JobState {
     }
 }
 
+/// Scope of a translation job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobScope {
+    Chapter,
+    Work,
+}
+
+impl JobScope {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Chapter => "chapter",
+            Self::Work => "work",
+        }
+    }
+}
+
 /// One running or recently finished translation job.
 #[derive(Debug)]
 pub struct TranslationJob {
     pub id: String,
     pub work_id: String,
     pub chapter_idx: i64,
+    pub scope: JobScope,
+    pub workers: usize,
     pub target_lang: &'static str,
     /// Display label ("Local ... · translategemma:4b"); no key.
     pub engine_label: String,
@@ -57,6 +75,8 @@ pub struct TranslationJob {
     pub engine_key: String,
     pub total: AtomicUsize,
     pub done: AtomicUsize,
+    pub chapters_total: AtomicUsize,
+    pub chapters_done: AtomicUsize,
     state: Mutex<JobState>,
     cancel: AtomicBool,
     pub started_at: i64,
@@ -76,16 +96,31 @@ impl TranslationJob {
             id,
             work_id,
             chapter_idx,
+            scope: JobScope::Chapter,
+            workers: 1,
             target_lang,
             engine_label,
             engine_key,
             total: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
+            chapters_total: AtomicUsize::new(1),
+            chapters_done: AtomicUsize::new(0),
             state: Mutex::new(JobState::Running),
             cancel: AtomicBool::new(false),
             started_at: now_secs(),
             started: Instant::now(),
         }
+    }
+
+    pub fn with_scope(mut self, scope: JobScope) -> Self {
+        self.scope = scope;
+        *self.chapters_total.get_mut() = usize::from(scope == JobScope::Chapter);
+        self
+    }
+
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers.max(1);
+        self
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -120,10 +155,14 @@ impl TranslationJob {
             id: self.id.clone(),
             work_id: self.work_id.clone(),
             chapter_idx: self.chapter_idx,
+            scope: self.scope,
+            workers: self.workers,
             target_lang: self.target_lang.to_string(),
             engine_label: self.engine_label.clone(),
             total: self.total.load(Ordering::SeqCst),
             done: self.done.load(Ordering::SeqCst),
+            chapters_total: self.chapters_total.load(Ordering::SeqCst),
+            chapters_done: self.chapters_done.load(Ordering::SeqCst),
             state: self.state(),
             started_at: self.started_at,
         }
@@ -136,10 +175,14 @@ pub struct JobStatus {
     pub id: String,
     pub work_id: String,
     pub chapter_idx: i64,
+    pub scope: JobScope,
+    pub workers: usize,
     pub target_lang: String,
     pub engine_label: String,
     pub total: usize,
     pub done: usize,
+    pub chapters_total: usize,
+    pub chapters_done: usize,
     pub state: JobState,
     pub started_at: i64,
 }
@@ -177,6 +220,11 @@ impl TranslationJobs {
 
     pub fn active(&self) -> Option<Arc<TranslationJob>> {
         self.active.clone()
+    }
+
+    /// Recently finished jobs, newest first.
+    pub fn recent(&self) -> Vec<Arc<TranslationJob>> {
+        self.recent.iter().rev().map(Arc::clone).collect()
     }
 
     /// Looks a job up by id, running or recently finished.

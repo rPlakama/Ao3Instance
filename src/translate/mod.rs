@@ -19,14 +19,18 @@ pub mod languages;
 pub mod presets;
 pub mod prompt;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+use tokio::sync::Mutex;
 
 use crate::error::{Error, Result};
 use crate::store::{NewTranslationBlock, Store, StoredTranslationBlock};
 pub use config::TranslationConfig;
 pub use engine::{BatchRequest, Engine, ModelDiscovery, discover_models};
-pub use jobs::{JobState, JobStatus, TranslationJob, TranslationJobs};
+pub use jobs::{JobScope, JobState, JobStatus, TranslationJob, TranslationJobs};
 pub use languages::Language;
 pub use presets::{EngineFamily, Protocol, TranslationPreset};
 
@@ -261,71 +265,82 @@ pub fn assemble(plan: &TranslationPlan) -> Option<ChapterTranslation> {
 }
 
 /// Result of a completed job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobEnd {
     Done,
     Cancelled,
 }
 
-/// Translates every missing block, storing each batch as it completes.
-///
-/// One batch failure aborts the job; blocks stored by earlier batches stay in
-/// SQLite, so the next click resumes instead of paying twice.
-pub async fn run_job(
-    store: &Store,
-    engine: &Engine,
-    config: &TranslationConfig,
-    source: &ChapterSource,
-    plan: &TranslationPlan,
-    job: &TranslationJob,
-) -> Result<JobEnd> {
-    let missing = plan.missing();
-    job.total
-        .store(missing.len(), std::sync::atomic::Ordering::SeqCst);
-    if missing.is_empty() {
-        return Ok(JobEnd::Done);
-    }
-    let source_hint = source.declared_language.as_deref();
-    let html_blocks: Vec<String> = missing
-        .iter()
-        .map(|block| block.source_html.clone())
-        .collect();
-    let batches = if config.preset.family == EngineFamily::Local {
-        prompt::single_batches(html_blocks.len())
-    } else {
-        prompt::batches(&html_blocks, config.chunk_chars)
-    };
+/// One chapter queued inside a whole-work background translation job.
+pub struct ChapterWork {
+    pub chapter_idx: i64,
+    pub source: ChapterSource,
+    pub plan: TranslationPlan,
+}
 
-    for (batch_index, indices) in batches.iter().enumerate() {
-        if job.is_cancelled() {
-            return Ok(JobEnd::Cancelled);
-        }
+/// Partitions a chapter's missing blocks into batches according to provider family and workers.
+///
+/// * Local providers always send one paragraph (block) per request, so `workers > 1`
+///   parallelizes paragraphs across workers.
+/// * Inference providers split a chapter across `workers` (capped by `chunk_chars`)
+///   when `workers > 1`, or respect `chunk_chars` sequentially when `workers == 1`.
+pub(crate) fn chapter_batches(
+    html_blocks: &[String],
+    config: &TranslationConfig,
+    workers: usize,
+) -> Vec<Vec<usize>> {
+    if config.preset.family == EngineFamily::Local {
+        return prompt::single_batches(html_blocks.len());
+    }
+    if workers <= 1 || html_blocks.len() <= 1 {
+        return prompt::batches(html_blocks, config.chunk_chars);
+    }
+    let total_chars: usize = html_blocks
+        .iter()
+        .map(|block| html::text_of(block).chars().count())
+        .sum();
+    let effective = total_chars.div_ceil(workers).clamp(1, config.chunk_chars);
+    prompt::batches(html_blocks, effective)
+}
+
+#[derive(Clone)]
+struct JobRunner {
+    store: Store,
+    engine: Arc<Engine>,
+    config: Arc<TranslationConfig>,
+    job: Arc<TranslationJob>,
+    db_lock: Arc<Mutex<()>>,
+}
+
+impl JobRunner {
+    async fn run_one_batch(
+        &self,
+        chapter_idx: i64,
+        source_hint: Option<&str>,
+        missing: &[PlanBlock],
+        batch_index: usize,
+        indices: &[usize],
+    ) -> Result<()> {
         let blocks: Vec<String> = indices
             .iter()
-            .map(|index| html_blocks[*index].clone())
+            .map(|index| missing[*index].source_html.clone())
             .collect();
-        let nonce = format!("{}-{}", job.id, batch_index);
+        let nonce = format!("{}-c{chapter_idx}-b{batch_index}", self.job.id);
         let batch_request = BatchRequest {
             source_hint,
-            target: config.target,
+            target: self.config.target,
             blocks: &blocks,
-            glossary: &config.glossary,
+            glossary: &self.config.glossary,
             nonce: &nonce,
             strict: false,
         };
-        let translated = match engine.translate(&batch_request).await {
-            Ok(translated) => translated,
-            Err(error) => {
-                if job.is_cancelled() {
-                    return Ok(JobEnd::Cancelled);
-                }
-                return Err(error);
-            }
-        };
+        let translated = self.engine.translate(&batch_request).await?;
         let mut rows: Vec<String> = Vec::with_capacity(indices.len());
         for (slot, index) in indices.iter().enumerate() {
-            let block = missing[*index];
+            let block = &missing[*index];
             let candidate = translated.get(slot).cloned().unwrap_or_default();
-            let cleaned = clean_block(engine, config, source_hint, block, &candidate).await?;
+            let cleaned =
+                clean_block(&self.engine, &self.config, source_hint, block, &candidate).await?;
             rows.push(cleaned);
         }
         let new_blocks: Vec<NewTranslationBlock<'_>> = indices
@@ -337,17 +352,295 @@ pub async fn run_job(
                 html: &rows[slot],
             })
             .collect();
-        store
+        let _guard = self.db_lock.lock().await;
+        self.store
             .put_translation_blocks(
-                &job.work_id,
-                job.chapter_idx,
-                config.target.bcp47,
-                &job.engine_key,
+                &self.job.work_id,
+                chapter_idx,
+                self.config.target.bcp47,
+                &self.job.engine_key,
                 &new_blocks,
             )
             .await?;
-        job.done
-            .fetch_add(indices.len(), std::sync::atomic::Ordering::SeqCst);
+        self.job.done.fetch_add(indices.len(), Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+async fn run_chapter_batches(
+    runner: Arc<JobRunner>,
+    chapter_idx: i64,
+    source_hint: Option<String>,
+    missing: Vec<PlanBlock>,
+    batches: Vec<Vec<usize>>,
+    workers: usize,
+    stop: Arc<AtomicBool>,
+) -> Result<JobEnd> {
+    if batches.is_empty() {
+        return Ok(JobEnd::Done);
+    }
+    let worker_count = workers.clamp(1, batches.len());
+    if worker_count == 1 {
+        for (batch_index, indices) in batches.iter().enumerate() {
+            if runner.job.is_cancelled() || stop.load(Ordering::SeqCst) {
+                return Ok(if runner.job.is_cancelled() {
+                    JobEnd::Cancelled
+                } else {
+                    JobEnd::Done
+                });
+            }
+            if let Err(error) = runner
+                .run_one_batch(
+                    chapter_idx,
+                    source_hint.as_deref(),
+                    &missing,
+                    batch_index,
+                    indices,
+                )
+                .await
+            {
+                if runner.job.is_cancelled() {
+                    return Ok(JobEnd::Cancelled);
+                }
+                return Err(error);
+            }
+        }
+        return Ok(JobEnd::Done);
+    }
+
+    type BatchQueue = Arc<Mutex<VecDeque<(usize, Vec<usize>)>>>;
+
+    let missing = Arc::new(missing);
+    let queue: BatchQueue = Arc::new(Mutex::new(batches.into_iter().enumerate().collect()));
+    let first_error: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for _ in 0..worker_count {
+        let runner = Arc::clone(&runner);
+        let missing = Arc::clone(&missing);
+        let queue = Arc::clone(&queue);
+        let stop = Arc::clone(&stop);
+        let first_error = Arc::clone(&first_error);
+        let source_hint = source_hint.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                if runner.job.is_cancelled() || stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let next = queue.lock().await.pop_front();
+                let Some((batch_index, indices)) = next else {
+                    break;
+                };
+                if let Err(error) = runner
+                    .run_one_batch(
+                        chapter_idx,
+                        source_hint.as_deref(),
+                        &missing,
+                        batch_index,
+                        &indices,
+                    )
+                    .await
+                {
+                    if !runner.job.is_cancelled() {
+                        stop.store(true, Ordering::SeqCst);
+                        let mut slot = first_error.lock().await;
+                        if slot.is_none() {
+                            *slot = Some(error);
+                        }
+                    }
+                    break;
+                }
+            }
+        }));
+    }
+
+    for handle in handles {
+        drop(handle.await);
+    }
+    if runner.job.is_cancelled() {
+        return Ok(JobEnd::Cancelled);
+    }
+    if let Some(error) = first_error.lock().await.take() {
+        return Err(error);
+    }
+    Ok(JobEnd::Done)
+}
+
+/// Translates every missing block of a single chapter, storing each batch as it completes.
+///
+/// With `config.workers > 1`, paragraphs/batches of the chapter run in parallel across workers.
+pub async fn run_job(
+    store: Store,
+    engine: Arc<Engine>,
+    config: Arc<TranslationConfig>,
+    source: ChapterSource,
+    plan: TranslationPlan,
+    job: Arc<TranslationJob>,
+) -> Result<JobEnd> {
+    let missing: Vec<PlanBlock> = plan.missing().into_iter().cloned().collect();
+    job.chapters_total.store(1, Ordering::SeqCst);
+    job.total.store(missing.len(), Ordering::SeqCst);
+    if missing.is_empty() {
+        job.chapters_done.store(1, Ordering::SeqCst);
+        return Ok(JobEnd::Done);
+    }
+    let html_blocks: Vec<String> = missing
+        .iter()
+        .map(|block| block.source_html.clone())
+        .collect();
+    let batches = chapter_batches(&html_blocks, &config, config.workers);
+    let workers = config.workers;
+    let runner = Arc::new(JobRunner {
+        store,
+        engine,
+        config,
+        job: Arc::clone(&job),
+        db_lock: Arc::new(Mutex::new(())),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let end = run_chapter_batches(
+        runner,
+        job.chapter_idx,
+        source.declared_language,
+        missing,
+        batches,
+        workers,
+        stop,
+    )
+    .await?;
+    if end == JobEnd::Done {
+        job.chapters_done.store(1, Ordering::SeqCst);
+    }
+    Ok(end)
+}
+
+/// Translates multiple chapters in the background: 1 chapter per worker (or
+/// paragraph-parallel within the chapter when only 1 chapter needs work).
+pub async fn run_work_job(
+    store: Store,
+    engine: Arc<Engine>,
+    config: Arc<TranslationConfig>,
+    chapters: Vec<ChapterWork>,
+    job: Arc<TranslationJob>,
+) -> Result<JobEnd> {
+    let total_chapters = chapters.len();
+    let total_blocks: usize = chapters
+        .iter()
+        .map(|chapter| chapter.plan.missing().len())
+        .sum();
+    job.chapters_total.store(total_chapters, Ordering::SeqCst);
+    job.total.store(total_blocks, Ordering::SeqCst);
+    if chapters.is_empty() || total_blocks == 0 {
+        job.chapters_done.store(total_chapters, Ordering::SeqCst);
+        return Ok(JobEnd::Done);
+    }
+
+    let db_lock = Arc::new(Mutex::new(()));
+    let workers = config.workers;
+    let runner = Arc::new(JobRunner {
+        store,
+        engine,
+        config,
+        job: Arc::clone(&job),
+        db_lock,
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+
+    if chapters.len() == 1 {
+        if let Some(chapter) = chapters.into_iter().next() {
+            let missing: Vec<PlanBlock> = chapter.plan.missing().into_iter().cloned().collect();
+            let html_blocks: Vec<String> = missing
+                .iter()
+                .map(|block| block.source_html.clone())
+                .collect();
+            let batches = chapter_batches(&html_blocks, &runner.config, workers);
+            let end = run_chapter_batches(
+                Arc::clone(&runner),
+                chapter.chapter_idx,
+                chapter.source.declared_language,
+                missing,
+                batches,
+                workers,
+                stop,
+            )
+            .await?;
+            if end == JobEnd::Done {
+                job.chapters_done.store(1, Ordering::SeqCst);
+            }
+            return Ok(end);
+        }
+        return Ok(JobEnd::Done);
+    }
+
+    let worker_count = workers.clamp(1, chapters.len());
+    let queue: Arc<Mutex<VecDeque<ChapterWork>>> = Arc::new(Mutex::new(chapters.into()));
+    let first_error: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for _ in 0..worker_count {
+        let runner = Arc::clone(&runner);
+        let queue = Arc::clone(&queue);
+        let stop = Arc::clone(&stop);
+        let first_error = Arc::clone(&first_error);
+        handles.push(tokio::spawn(async move {
+            loop {
+                if runner.job.is_cancelled() || stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let next = queue.lock().await.pop_front();
+                let Some(chapter) = next else {
+                    break;
+                };
+                let missing: Vec<PlanBlock> = chapter.plan.missing().into_iter().cloned().collect();
+                if missing.is_empty() {
+                    runner.job.chapters_done.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                let html_blocks: Vec<String> = missing
+                    .iter()
+                    .map(|block| block.source_html.clone())
+                    .collect();
+                let batches = chapter_batches(&html_blocks, &runner.config, 1);
+                match run_chapter_batches(
+                    Arc::clone(&runner),
+                    chapter.chapter_idx,
+                    chapter.source.declared_language,
+                    missing,
+                    batches,
+                    1,
+                    Arc::clone(&stop),
+                )
+                .await
+                {
+                    Ok(JobEnd::Done) => {
+                        if !stop.load(Ordering::SeqCst) {
+                            runner.job.chapters_done.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Ok(JobEnd::Cancelled) => break,
+                    Err(error) => {
+                        if !runner.job.is_cancelled() {
+                            stop.store(true, Ordering::SeqCst);
+                            let mut slot = first_error.lock().await;
+                            if slot.is_none() {
+                                *slot = Some(error);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    for handle in handles {
+        drop(handle.await);
+    }
+    if job.is_cancelled() {
+        return Ok(JobEnd::Cancelled);
+    }
+    if let Some(error) = first_error.lock().await.take() {
+        return Err(error);
     }
     Ok(JobEnd::Done)
 }
@@ -604,5 +897,36 @@ mod tests {
         assert!(html::accept_translation(source, "<p>Seguro.</p><script>x()</script>").is_ok());
         let cleaned = crate::render::sanitize("<p>Seguro.</p><script>x()</script>");
         assert!(!cleaned.contains("script"), "{cleaned}");
+    }
+
+    #[test]
+    fn chapter_batches_scale_with_workers_and_provider_family() {
+        let blocks = vec![
+            format!("<p>{}</p>", "a".repeat(200)),
+            format!("<p>{}</p>", "b".repeat(200)),
+            format!("<p>{}</p>", "c".repeat(200)),
+            format!("<p>{}</p>", "d".repeat(200)),
+        ];
+        let mut inference = TranslationConfig::defaults();
+        inference.preset = presets::by_id("nano-gpt");
+        inference.chunk_chars = 1_000;
+        assert_eq!(
+            chapter_batches(&blocks, &inference, 1),
+            vec![vec![0, 1, 2, 3]]
+        );
+        assert_eq!(
+            chapter_batches(&blocks, &inference, 4),
+            vec![vec![0], vec![1], vec![2], vec![3]]
+        );
+
+        let local = TranslationConfig::defaults();
+        assert_eq!(
+            chapter_batches(&blocks, &local, 1),
+            vec![vec![0], vec![1], vec![2], vec![3]]
+        );
+        assert_eq!(
+            chapter_batches(&blocks, &local, 4),
+            vec![vec![0], vec![1], vec![2], vec![3]]
+        );
     }
 }

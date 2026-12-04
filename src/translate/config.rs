@@ -26,6 +26,7 @@ pub const KEY_ENDPOINT: &str = "translation.endpoint";
 pub const KEY_MODEL: &str = "translation.model";
 pub const KEY_API_KEY: &str = "translation.api_key";
 pub const KEY_CHUNK: &str = "translation.chunk_chars";
+pub const KEY_WORKERS: &str = "translation.workers";
 pub const KEY_NOTES: &str = "translation.notes";
 pub const KEY_AUTO_SHOW: &str = "translation.auto_show";
 pub const KEY_GLOSSARY: &str = "translation.glossary";
@@ -43,6 +44,7 @@ pub struct TranslationConfig {
     pub model: String,
     pub api_key: Option<SecretString>,
     pub chunk_chars: usize,
+    pub workers: usize,
     pub translate_notes: bool,
     pub auto_show: bool,
     pub glossary: Vec<(String, String)>,
@@ -62,6 +64,7 @@ impl TranslationConfig {
             model: String::new(),
             api_key: None,
             chunk_chars: preset.family.default_chunk_chars(),
+            workers: consts::TRANSLATION_WORKERS_DEFAULT,
             translate_notes: true,
             auto_show: true,
             glossary: Vec::new(),
@@ -126,6 +129,15 @@ impl TranslationConfig {
                 "translation chunk size must be {}..={} characters",
                 consts::TRANSLATION_CHUNK_MIN,
                 consts::TRANSLATION_CHUNK_MAX
+            )));
+        }
+        if !(consts::TRANSLATION_WORKERS_MIN..=consts::TRANSLATION_WORKERS_MAX)
+            .contains(&self.workers)
+        {
+            return Err(Error::Config(format!(
+                "translation workers must be {}..={}",
+                consts::TRANSLATION_WORKERS_MIN,
+                consts::TRANSLATION_WORKERS_MAX
             )));
         }
         let glossary_bytes = format_glossary(&self.glossary).len();
@@ -204,6 +216,14 @@ impl TranslationConfig {
                 (consts::TRANSLATION_CHUNK_MIN..=consts::TRANSLATION_CHUNK_MAX).contains(chars)
             })
             .unwrap_or_else(|| config.preset.family.default_chunk_chars());
+        config.workers = get_text(store, KEY_WORKERS)
+            .await
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|workers| {
+                (consts::TRANSLATION_WORKERS_MIN..=consts::TRANSLATION_WORKERS_MAX)
+                    .contains(workers)
+            })
+            .unwrap_or(consts::TRANSLATION_WORKERS_DEFAULT);
         config.translate_notes = get_bool(store, KEY_NOTES, true).await;
         config.auto_show = get_bool(store, KEY_AUTO_SHOW, true).await;
         config.glossary = parse_glossary(&get_text(store, KEY_GLOSSARY).await.unwrap_or_default());
@@ -247,6 +267,9 @@ impl TranslationConfig {
         store.set_setting(KEY_API_KEY, &encrypted).await?;
         store
             .set_setting(KEY_CHUNK, &self.chunk_chars.to_string())
+            .await?;
+        store
+            .set_setting(KEY_WORKERS, &self.workers.to_string())
             .await?;
         store
             .set_setting(KEY_NOTES, if self.translate_notes { "1" } else { "0" })
@@ -535,6 +558,12 @@ mod tests {
         config.chunk_chars = 10;
         assert!(config.validate_shape(false).is_err());
         config.chunk_chars = 4_000;
+        config.workers = 0;
+        assert!(config.validate_shape(false).is_err());
+        config.workers = 17;
+        assert!(config.validate_shape(false).is_err());
+        config.workers = 2;
+        assert!(config.validate_shape(false).is_ok());
         config.endpoint_override = "http://example.org".into();
         assert!(config.validate_shape(false).is_err());
         config.endpoint_override.clear();
@@ -614,6 +643,7 @@ mod tests {
         config.api_key = Some(SecretString::new("sk-secret-value"));
         config.target = languages::by_code("es").expect("es");
         config.chunk_chars = 3_000;
+        config.workers = 4;
         config.translate_notes = false;
         config.auto_show = false;
         config.glossary = parse_glossary("Hogwarts => Hogwarts");
@@ -630,6 +660,7 @@ mod tests {
         assert_eq!(loaded.model, "deepseek/deepseek-v4.1-flash");
         assert_eq!(loaded.target.bcp47, "es");
         assert_eq!(loaded.chunk_chars, 3_000);
+        assert_eq!(loaded.workers, 4);
         assert!(!loaded.translate_notes);
         assert!(!loaded.auto_show);
         assert_eq!(loaded.glossary.len(), 1);

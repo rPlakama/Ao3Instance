@@ -26,15 +26,63 @@ use crate::error::Error;
 use crate::render::{self, NavSection};
 use crate::time::now_secs;
 use crate::translate::config::parse_glossary;
-use crate::translate::jobs::{JobState, TranslationJob};
+use crate::translate::jobs::{JobScope, JobState, JobStatus, TranslationJob};
 use crate::translate::languages;
 use crate::translate::presets;
-use crate::translate::{self, ChapterSource, TranslationConfig};
+use crate::translate::{self, ChapterSource, ChapterWork, TranslationConfig};
+
+pub(super) async fn redirect_to_prefs() -> Redirect {
+    Redirect::to("/session/translation")
+}
 
 #[derive(Deserialize)]
 pub(super) struct PrefsQuery {
     ok: Option<String>,
     error: Option<String>,
+}
+
+async fn snapshot_jobs(state: &AppState) -> (Option<JobStatus>, Vec<JobStatus>) {
+    let jobs = state.translation_jobs.lock().await;
+    let active = jobs.active().map(|job| job.snapshot());
+    let recent = jobs
+        .recent()
+        .into_iter()
+        .take(5)
+        .map(|job| job.snapshot())
+        .collect();
+    (active, recent)
+}
+
+fn job_to_json(status: &JobStatus) -> serde_json::Value {
+    let target_name = languages::by_code(&status.target_lang)
+        .map(|language| language.english.to_string())
+        .unwrap_or_else(|| status.target_lang.clone());
+    json!({
+        "id": status.id,
+        "work_id": status.work_id,
+        "chapter_idx": status.chapter_idx,
+        "scope": status.scope.key(),
+        "target_lang": status.target_lang,
+        "target_name": target_name,
+        "engine_label": status.engine_label,
+        "workers": status.workers,
+        "total": status.total,
+        "done": status.done,
+        "percent": status.percent(),
+        "chapters_total": status.chapters_total,
+        "chapters_done": status.chapters_done,
+        "state": status.state.key(),
+        "error": status.state.error(),
+        "started_at": status.started_at,
+    })
+}
+
+pub(super) async fn jobs_json(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let (active, recent) = snapshot_jobs(&state).await;
+    Json(json!({
+        "active": active.as_ref().map(job_to_json),
+        "recent": recent.iter().map(job_to_json).collect::<Vec<_>>(),
+    }))
 }
 
 pub(super) async fn prefs(
@@ -45,12 +93,15 @@ pub(super) async fn prefs(
     let config = state.translation.read().await.clone();
     let runs = state.store.recent_translation_runs(5).await?;
     let blocks_cached = state.store.count_translation_blocks().await?;
+    let (active_job, recent_jobs) = snapshot_jobs(&state).await;
     let view = render::TranslationPrefsView {
         allowed: state.translation_allowed,
         config: config.as_ref(),
         languages: languages::LANGUAGES,
         presets: presets::PRESETS,
         discovered_models: &[],
+        active_job: active_job.as_ref(),
+        recent_jobs: &recent_jobs,
         blocks_cached,
         runs: &runs,
         notice: query.ok.as_deref(),
@@ -69,6 +120,7 @@ pub(super) struct PrefsForm {
     api_key: Option<String>,
     clear_key: Option<String>,
     chunk_chars: Option<String>,
+    workers: Option<String>,
     notes: Option<String>,
     auto_show: Option<String>,
     glossary: Option<String>,
@@ -144,6 +196,20 @@ pub(super) async fn save(
         },
         None => fallback_chunk,
     };
+    next.workers = match form
+        .workers
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => match value.parse::<usize>() {
+            Ok(workers) => workers,
+            Err(_) => {
+                return Ok(redirect_prefs("error", "Workers must be a whole number."));
+            }
+        },
+        None => old.workers,
+    };
     next.translate_notes = form.notes.is_some();
     next.auto_show = form.auto_show.is_some();
     next.glossary = parse_glossary(form.glossary.as_deref().unwrap_or(""));
@@ -208,6 +274,7 @@ pub(super) struct ModelsForm {
     api_key: Option<String>,
     clear_key: Option<String>,
     chunk_chars: Option<String>,
+    workers: Option<String>,
     notes: Option<String>,
     auto_show: Option<String>,
     glossary: Option<String>,
@@ -314,6 +381,14 @@ pub(super) async fn models(
     } else {
         draft.chunk_chars = preset.family.default_chunk_chars();
     }
+    if let Some(workers) = form
+        .workers
+        .as_deref()
+        .map(str::trim)
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        draft.workers = workers;
+    }
     draft.translate_notes = form.notes.is_some();
     draft.auto_show = form.auto_show.is_some();
     if let Some(glossary) = form.glossary.as_deref() {
@@ -330,12 +405,15 @@ pub(super) async fn models(
     let page = super::page_context(&state, "Translation — AO3Instance", NavSection::Session).await;
     let runs = state.store.recent_translation_runs(5).await?;
     let blocks_cached = state.store.count_translation_blocks().await?;
+    let (active_job, recent_jobs) = snapshot_jobs(&state).await;
     let view = render::TranslationPrefsView {
         allowed: state.translation_allowed,
         config: &draft,
         languages: languages::LANGUAGES,
         presets: presets::PRESETS,
         discovered_models: &discovered_models,
+        active_job: active_job.as_ref(),
+        recent_jobs: &recent_jobs,
         blocks_cached,
         runs: &runs,
         notice: notice.as_deref(),
@@ -371,6 +449,24 @@ fn resolve_api_key(
 pub(super) struct StartForm {
     chapter: i64,
     lang: Option<String>,
+    scope: Option<String>,
+    view_full_work: Option<String>,
+}
+
+fn chapter_source(
+    declared_language: &Option<String>,
+    chapter: &crate::store::StoredChapter,
+) -> ChapterSource {
+    ChapterSource {
+        declared_language: declared_language.clone(),
+        title: chapter.title.clone(),
+        body_html: render::sanitize(&chapter.body_html),
+        notes_html: chapter
+            .notes_html
+            .as_deref()
+            .filter(|notes| !notes.trim().is_empty())
+            .map(render::sanitize),
+    }
 }
 
 pub(super) async fn start(
@@ -408,7 +504,7 @@ pub(super) async fn start(
 
     let work = state.store.get_work(&id).await?.ok_or(AppError::NotFound)?;
     let chapters = state.store.get_chapters(&id).await?;
-    let chapter = chapters
+    let current_chapter = chapters
         .iter()
         .find(|chapter| chapter.idx == form.chapter)
         .ok_or(AppError::NotFound)?;
@@ -422,55 +518,160 @@ pub(super) async fn start(
         )));
     }
 
-    let source = ChapterSource {
-        declared_language: work.language.clone(),
-        title: chapter.title.clone(),
-        body_html: render::sanitize(&chapter.body_html),
-        notes_html: chapter
-            .notes_html
-            .as_deref()
-            .filter(|notes| !notes.trim().is_empty())
-            .map(render::sanitize),
+    let scope = match form.scope.as_deref().map(str::trim) {
+        Some("work") => JobScope::Work,
+        _ => JobScope::Chapter,
     };
-    let cached = state
-        .store
-        .get_translation_blocks(&id, form.chapter, config.target.bcp47, &config.engine_key())
-        .await?;
-    let plan = translate::plan(&source, config.translate_notes, &cached)
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    if plan.complete() {
-        return Ok(reader_redirect(
-            &id,
-            form.chapter,
-            config.target.bcp47,
-            None,
-        ));
+    let full_work = form.view_full_work.is_some();
+
+    enum WorkPayload {
+        Chapter {
+            source: ChapterSource,
+            plan: Box<translate::TranslationPlan>,
+        },
+        Work {
+            chapters: Vec<ChapterWork>,
+        },
     }
 
-    let engine = translate::Engine::build(&config, state.translation_allow_remote)
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    let job = Arc::new(TranslationJob::new(
-        new_job_id(),
-        id.clone(),
-        form.chapter,
-        config.target.bcp47,
-        engine.label(),
-        config.engine_key(),
-    ));
+    let (payload, planned_chars) = match scope {
+        JobScope::Chapter => {
+            let source = chapter_source(&work.language, current_chapter);
+            let cached = state
+                .store
+                .get_translation_blocks(
+                    &id,
+                    form.chapter,
+                    config.target.bcp47,
+                    &config.engine_key(),
+                )
+                .await?;
+            let plan = translate::plan(&source, config.translate_notes, &cached)
+                .map_err(|error| AppError::BadRequest(error.to_string()))?;
+            if plan.complete() {
+                return Ok(reader_redirect(
+                    &id,
+                    form.chapter,
+                    config.target.bcp47,
+                    None,
+                ));
+            }
+            let chars = plan.missing_chars();
+            (
+                WorkPayload::Chapter {
+                    source,
+                    plan: Box::new(plan),
+                },
+                chars,
+            )
+        }
+        JobScope::Work => {
+            let mut queued = Vec::new();
+            let mut had_complete = false;
+            let mut total_chars = 0usize;
+            for chapter in &chapters {
+                let source = chapter_source(&work.language, chapter);
+                let cached = state
+                    .store
+                    .get_translation_blocks(
+                        &id,
+                        chapter.idx,
+                        config.target.bcp47,
+                        &config.engine_key(),
+                    )
+                    .await?;
+                let plan = match translate::plan(&source, config.translate_notes, &cached) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        if chapters.len() == 1 {
+                            return Err(AppError::BadRequest(error.to_string()));
+                        }
+                        continue;
+                    }
+                };
+                if plan.complete() {
+                    had_complete = true;
+                    continue;
+                }
+                total_chars = total_chars.saturating_add(plan.missing_chars());
+                queued.push(ChapterWork {
+                    chapter_idx: chapter.idx,
+                    source,
+                    plan,
+                });
+            }
+            if queued.is_empty() {
+                if had_complete {
+                    return Ok(reader_redirect(
+                        &id,
+                        form.chapter,
+                        config.target.bcp47,
+                        None,
+                    ));
+                }
+                return Err(AppError::BadRequest(
+                    "this work has no text to translate".into(),
+                ));
+            }
+            (WorkPayload::Work { chapters: queued }, total_chars)
+        }
+    };
+
+    let engine = Arc::new(
+        translate::Engine::build(&config, state.translation_allow_remote)
+            .map_err(|error| AppError::BadRequest(error.to_string()))?,
+    );
+    let job = Arc::new(
+        TranslationJob::new(
+            new_job_id(),
+            id.clone(),
+            form.chapter,
+            config.target.bcp47,
+            engine.label(),
+            config.engine_key(),
+        )
+        .with_scope(scope)
+        .with_workers(config.workers),
+    );
     {
         let mut jobs = state.translation_jobs.lock().await;
-        if let Err(active) = jobs.start(Arc::clone(&job)) {
-            return Ok(Redirect::to(&format!("/translate/{}?busy=1", active.id)));
+        if jobs.start(Arc::clone(&job)).is_err() {
+            return Ok(reader_notice_redirect(
+                &id,
+                form.chapter,
+                full_work,
+                "translation_busy",
+            ));
         }
     }
 
-    let planned_chars = plan.missing_chars();
     let config = Arc::new(config);
     let bg_state = Arc::clone(&state);
     let bg_job = Arc::clone(&job);
     tokio::spawn(async move {
-        let result =
-            translate::run_job(&bg_state.store, &engine, &config, &source, &plan, &bg_job).await;
+        let result = match payload {
+            WorkPayload::Chapter { source, plan } => {
+                translate::run_job(
+                    bg_state.store.clone(),
+                    engine,
+                    Arc::clone(&config),
+                    source,
+                    *plan,
+                    Arc::clone(&bg_job),
+                )
+                .await
+            }
+            WorkPayload::Work { chapters } => {
+                translate::run_work_job(
+                    bg_state.store.clone(),
+                    engine,
+                    Arc::clone(&config),
+                    chapters,
+                    Arc::clone(&bg_job),
+                )
+                .await
+            }
+        };
         let (terminal, outcome, error) = match result {
             Ok(translate::JobEnd::Done) => (JobState::Done, "done", None),
             Ok(translate::JobEnd::Cancelled) => (JobState::Cancelled, "cancelled", None),
@@ -497,7 +698,16 @@ pub(super) async fn start(
         bg_state.translation_jobs.lock().await.finish(&bg_job.id);
     });
 
-    Ok(Redirect::to(&format!("/translate/{}", job.id)))
+    let started_notice = match scope {
+        JobScope::Work => "translation_work_started",
+        JobScope::Chapter => "translation_started",
+    };
+    Ok(reader_notice_redirect(
+        &id,
+        form.chapter,
+        full_work,
+        started_notice,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -546,6 +756,7 @@ pub(super) async fn job(
 pub(super) async fn cancel(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Handled<Redirect> {
     if !state.translation_jobs.lock().await.cancel(&job_id) {
         return Ok(redirect_prefs(
@@ -553,7 +764,31 @@ pub(super) async fn cancel(
             "This translation job is no longer running; start again from the chapter.",
         ));
     }
+    let next = if body.is_empty() {
+        None
+    } else {
+        super::writes::parse_form_body(&body)
+            .ok()
+            .and_then(|fields| fields.get("next").and_then(|vals| vals.first()).cloned())
+    };
+    if next.as_deref() == Some("/session/translation") {
+        return Ok(Redirect::to("/session/translation"));
+    }
     Ok(Redirect::to(&format!("/translate/{job_id}")))
+}
+
+fn reader_notice_redirect(work_id: &str, chapter: i64, full_work: bool, notice: &str) -> Redirect {
+    let view_query = if full_work {
+        "&view_full_work=true"
+    } else {
+        ""
+    };
+    let notice = notice_text(notice)
+        .map(|_| format!("&notice={}", percent_encode(notice, SpaceMode::Percent20)))
+        .unwrap_or_default();
+    Redirect::to(&format!(
+        "/read/{work_id}?chapter={chapter}{view_query}{notice}"
+    ))
 }
 
 fn reader_redirect(work_id: &str, chapter: i64, lang: &str, notice: Option<&str>) -> Redirect {

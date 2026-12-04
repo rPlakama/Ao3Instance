@@ -67,6 +67,7 @@ pub struct TranslationView<'a> {
     pub engine_label: &'a str,
     pub showing: bool,
     pub available: bool,
+    pub work_complete: bool,
     pub progress: (usize, usize),
     pub same_language: bool,
     pub configured: bool,
@@ -74,6 +75,8 @@ pub struct TranslationView<'a> {
     pub auto_show: bool,
     /// Newest cached block used by this page, when translated text is shown.
     pub cached_at: Option<i64>,
+    /// Currently running background translation job for this work, if any.
+    pub active_job: Option<&'a crate::translate::JobStatus>,
 }
 
 /// Everything the reader needs that is not the work itself.
@@ -171,6 +174,11 @@ pub fn read_page(
         &id, chapters, position, inside_pct, ctx,
     ));
     if let Some(view) = ctx.translation
+        && let Some(job) = view.active_job
+    {
+        body.push_str(&background_progress_banner(job));
+    }
+    if let Some(view) = ctx.translation
         && view.showing
     {
         body.push_str(&translation_banner(&id, chapters, ctx, view));
@@ -258,6 +266,27 @@ fn translated_lang<'a>(ctx: &'a ReadContext<'_>, translated: bool) -> Option<&'a
     translated
         .then(|| ctx.translation.map(|view| view.target.bcp47))
         .flatten()
+}
+
+fn background_progress_banner(job: &crate::translate::JobStatus) -> String {
+    let scope_note = match job.scope {
+        crate::translate::JobScope::Work => format!(
+            "Whole work ({}/{} chapters)",
+            job.chapters_done, job.chapters_total
+        ),
+        crate::translate::JobScope::Chapter => format!("Chapter {}", job.chapter_idx),
+    };
+    format!(
+        "<div class=\"translation-bg-banner\" role=\"status\">\
+         <strong>Translating in background:</strong> {scope} · {done}/{total} blocks ({percent}%) \
+         · {workers} worker(s) · <a href=\"/session/translation\">View progress / Cancel</a>\
+         </div>",
+        scope = escape(&scope_note),
+        done = job.done,
+        total = job.total,
+        percent = job.percent(),
+        workers = job.workers,
+    )
 }
 
 /// Banner above the chapters when cached translated text is being rendered.

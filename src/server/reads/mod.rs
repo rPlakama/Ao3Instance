@@ -580,6 +580,61 @@ pub(super) async fn read_work(
         }
     }
     let showing = want_translated && !translated_indexes.is_empty();
+    let work_complete = if feature_ready && !same_language {
+        if chapters.len() <= 1 {
+            current_available
+        } else {
+            let mut all_complete = current_available;
+            if all_complete || full_work {
+                all_complete = true;
+                for chapter in &chapters {
+                    if !full_work && chapter.idx == current {
+                        continue;
+                    }
+                    let source = ChapterSource {
+                        declared_language: work.language.clone(),
+                        title: chapter.title.clone(),
+                        body_html: render::sanitize(&chapter.body_html),
+                        notes_html: chapter
+                            .notes_html
+                            .as_deref()
+                            .filter(|notes| !notes.trim().is_empty())
+                            .map(render::sanitize),
+                    };
+                    let cached_blocks = state
+                        .store
+                        .get_translation_blocks(
+                            &id,
+                            chapter.idx,
+                            target.bcp47,
+                            &translation_config.engine_key(),
+                        )
+                        .await?;
+                    if let Ok(plan) =
+                        translate::plan(&source, translation_config.translate_notes, &cached_blocks)
+                        && !plan.complete()
+                    {
+                        all_complete = false;
+                        break;
+                    }
+                }
+            }
+            all_complete
+        }
+    } else {
+        false
+    };
+    let active_job = if feature_ready {
+        state
+            .translation_jobs
+            .lock()
+            .await
+            .active()
+            .filter(|job| job.work_id == id)
+            .map(|job| job.snapshot())
+    } else {
+        None
+    };
     let engine_label = translation_config.display();
     let translation_view =
         (feature_ready || requested_lang.is_some()).then(|| render::TranslationView {
@@ -587,12 +642,14 @@ pub(super) async fn read_work(
             engine_label: &engine_label,
             showing,
             available: current_available,
+            work_complete,
             progress: current_progress,
             same_language,
             configured: translation_config.enabled,
             allowed: state.translation_allowed,
             auto_show: translation_config.auto_show,
             cached_at,
+            active_job: active_job.as_ref(),
         });
     let page = super::page_context(
         &state,

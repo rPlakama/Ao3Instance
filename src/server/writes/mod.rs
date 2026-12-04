@@ -218,6 +218,15 @@ pub(super) fn notice_text(key: &str) -> Option<&'static str> {
         "bookmark_deleted" => Some("Bookmark deleted on AO3."),
         "bookmark_delete_failed" => Some("AO3 rejected the bookmark delete; see the audit log."),
         "translation_done" => Some("Chapter translated."),
+        "translation_started" => Some(
+            "Chapter translation started in the background. Check progress on the Translation page.",
+        ),
+        "translation_work_started" => Some(
+            "Whole-work translation started in the background. Check progress on the Translation page.",
+        ),
+        "translation_busy" => Some(
+            "Another translation is already running. Check or cancel it on the Translation page.",
+        ),
         "translation_same_language" => Some("This work is already in your target language."),
         "work_published" => Some("Draft published on AO3."),
         "work_publish_failed" => Some("AO3 could not publish that draft; see the audit log."),

@@ -781,3 +781,108 @@
 
     syncProviderUi(false);
 })();
+
+/* Translation preferences: poll active background translation job every 2s
+   without reloading the page so form edits stay intact. */
+(function () {
+    "use strict";
+
+    var panel = document.querySelector("[data-translation-jobs-panel]");
+    if (!panel || panel.getAttribute("data-active-running") !== "1" || typeof window.fetch !== "function") {
+        return;
+    }
+
+    var timer = null;
+
+    function formatScope(job) {
+        if (job.scope === "work") {
+            return "Whole work (" + job.chapters_done + "/" + job.chapters_total + " chapters)";
+        }
+        return "Chapter " + job.chapter_idx;
+    }
+
+    function renderFinished(job) {
+        var body = panel.querySelector("[data-job-body]");
+        if (!body || !job) return;
+        panel.setAttribute("data-active-running", "0");
+        body.textContent = "";
+
+        var p = document.createElement("p");
+        p.className = "meta";
+
+        var strong = document.createElement("strong");
+        strong.textContent = "Latest: ";
+        p.appendChild(strong);
+        p.appendChild(document.createTextNode("Work "));
+
+        var workLink = document.createElement("a");
+        workLink.href = "/read/" + encodeURIComponent(job.work_id) + "?chapter=" + encodeURIComponent(job.chapter_idx);
+        workLink.textContent = job.work_id;
+        p.appendChild(workLink);
+
+        p.appendChild(document.createTextNode(
+            " \u00b7 " + formatScope(job) + " \u2192 " + (job.target_name || job.target_lang) +
+            " \u00b7 " + job.done + "/" + job.total + " blocks \u00b7 "
+        ));
+
+        if (job.state === "done") {
+            p.appendChild(document.createTextNode("Completed \u00b7 "));
+            var openLink = document.createElement("a");
+            openLink.href = "/read/" + encodeURIComponent(job.work_id) +
+                "?chapter=" + encodeURIComponent(job.chapter_idx) +
+                "&lang=" + encodeURIComponent(job.target_lang);
+            openLink.textContent = "Open translated work";
+            p.appendChild(openLink);
+        } else if (job.state === "cancelled") {
+            p.appendChild(document.createTextNode("Cancelled (completed blocks kept)"));
+        } else if (job.state === "failed") {
+            p.appendChild(document.createTextNode("Failed: " + (job.error || "error")));
+        }
+
+        body.appendChild(p);
+    }
+
+    function updateActive(job) {
+        var scopeEl = panel.querySelector("[data-job-scope]");
+        var barEl = panel.querySelector("[data-job-progressbar]");
+        var countsEl = panel.querySelector("[data-job-counts]");
+        if (scopeEl) scopeEl.textContent = formatScope(job);
+        if (barEl) {
+            barEl.setAttribute("aria-valuenow", String(job.percent));
+            var fill = barEl.querySelector("span");
+            if (fill) fill.style.width = job.percent + "%";
+        }
+        if (countsEl) {
+            countsEl.textContent = job.done + " of " + job.total + " blocks translated (" + job.percent + "%).";
+        }
+    }
+
+    function poll() {
+        window.fetch("/session/translation/jobs", {
+            credentials: "same-origin",
+            headers: { Accept: "application/json" }
+        })
+            .then(function (resp) {
+                if (!resp.ok) throw new Error("HTTP " + resp.status);
+                return resp.json();
+            })
+            .then(function (data) {
+                if (data && data.active) {
+                    updateActive(data.active);
+                } else {
+                    if (timer) {
+                        clearInterval(timer);
+                        timer = null;
+                    }
+                    if (data && Array.isArray(data.recent) && data.recent.length > 0) {
+                        renderFinished(data.recent[0]);
+                    }
+                }
+            })
+            .catch(function () {
+                // Keep polling quietly on transient errors.
+            });
+    }
+
+    timer = setInterval(poll, 2000);
+})();

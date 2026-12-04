@@ -95,7 +95,7 @@ pub(super) fn top_navigation(
     } else {
         out.push_str(&write_gate_item(ctx.write_gate));
     }
-    out.push_str(&translation_action(id, ctx));
+    out.push_str(&translation_action(id, chapters, ctx));
 
     // AO3 order: bookmark, mark, comments, subscribe (`_work_header_navigation`).
     out.push_str("<li class=\"comments\"><a href=\"#comments\">Comments</a></li>");
@@ -382,12 +382,13 @@ fn lang_hidden_input(ctx: &ReadContext<'_>) -> String {
     }
 }
 
-/// Reader translation control: translate, continue, or toggle views.
+/// Reader translation control: translate (`Just this Chapter` / `Whole Work`),
+/// background progress link, or toggle views.
 ///
 /// The form is a POST (cost/egress is never triggered by a GET). When the
 /// feature is off nothing is rendered; when it is on but not configured, a
 /// single link points at the preferences page.
-fn translation_action(id: &str, ctx: &ReadContext<'_>) -> String {
+fn translation_action(id: &str, chapters: &[StoredChapter], ctx: &ReadContext<'_>) -> String {
     let Some(view) = ctx.translation else {
         return String::new();
     };
@@ -412,39 +413,73 @@ fn translation_action(id: &str, ctx: &ReadContext<'_>) -> String {
     } else {
         ""
     };
-    if view.showing {
-        return format!(
-            "<li class=\"translation\"><a href=\"/read/{id}?chapter={chapter}{view_suffix}\
-             &amp;original=1\">Show original</a></li>"
-        );
-    }
-    if view.available {
-        return format!(
-            "<li class=\"translation\"><a href=\"/read/{id}?chapter={chapter}{view_suffix}\
-             &amp;lang={lang}\">Show translation ({lang})</a></li>"
-        );
-    }
-    let (done, total) = view.progress;
-    let percent = done
-        .min(total)
-        .saturating_mul(100)
-        .checked_div(total)
-        .unwrap_or(0);
-    let label = if done > 0 && done < total {
-        format!("Continue translation ({percent}%)")
-    } else {
-        format!("Translate to {target}")
-    };
-    let lang_hidden = if ctx.full_work {
+    let full_work_hidden = if ctx.full_work {
         "<input type=\"hidden\" name=\"view_full_work\" value=\"1\">"
     } else {
         ""
     };
-    format!(
-        "<li class=\"translation\"><form class=\"inline\" method=\"post\" \
-         action=\"/read/{id}/translate\">\
-         <input type=\"hidden\" name=\"chapter\" value=\"{chapter}\">\
-         <input type=\"hidden\" name=\"lang\" value=\"{lang}\">{lang_hidden}\
-         <button type=\"submit\">{label}</button></form></li>"
-    )
+
+    let mut out = String::new();
+    if view.showing {
+        out.push_str(&format!(
+            "<li class=\"translation\"><a href=\"/read/{id}?chapter={chapter}{view_suffix}\
+             &amp;original=1\">Show original</a></li>"
+        ));
+    } else if view.available {
+        out.push_str(&format!(
+            "<li class=\"translation\"><a href=\"/read/{id}?chapter={chapter}{view_suffix}\
+             &amp;lang={lang}\">Show translation ({lang})</a></li>"
+        ));
+    }
+
+    if let Some(job) = view.active_job {
+        out.push_str(&format!(
+            "<li class=\"translation\"><a href=\"/session/translation\">\
+             Translating\u{2026} ({percent}%)</a></li>",
+            percent = job.percent(),
+        ));
+        return out;
+    }
+
+    if !view.showing && !view.available {
+        let (done, total) = view.progress;
+        let percent = done
+            .min(total)
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0);
+        let chapter_label = if done > 0 && done < total {
+            format!("Just this Chapter ({percent}%)")
+        } else {
+            "Just this Chapter".to_string()
+        };
+        let button_label = format!("Translate ({target})");
+        out.push_str(&format!(
+            "<li class=\"translation dropdown\">\
+             <button type=\"button\" data-dropdown-toggle aria-haspopup=\"true\" \
+             aria-expanded=\"false\">{button_label}</button>\
+             <ul class=\"expandable secondary menu translation-menu\">\
+             <li><form method=\"post\" action=\"/read/{id}/translate\">\
+             <input type=\"hidden\" name=\"chapter\" value=\"{chapter}\">\
+             <input type=\"hidden\" name=\"lang\" value=\"{lang}\">{full_work_hidden}\
+             <input type=\"hidden\" name=\"scope\" value=\"chapter\">\
+             <button type=\"submit\">{chapter_label}</button></form></li>\
+             <li><form method=\"post\" action=\"/read/{id}/translate\">\
+             <input type=\"hidden\" name=\"chapter\" value=\"{chapter}\">\
+             <input type=\"hidden\" name=\"lang\" value=\"{lang}\">{full_work_hidden}\
+             <input type=\"hidden\" name=\"scope\" value=\"work\">\
+             <button type=\"submit\">Whole Work (in background)</button></form></li>\
+             </ul></li>"
+        ));
+    } else if chapters.len() > 1 && !view.work_complete {
+        out.push_str(&format!(
+            "<li class=\"translation\"><form class=\"inline\" method=\"post\" \
+             action=\"/read/{id}/translate\">\
+             <input type=\"hidden\" name=\"chapter\" value=\"{chapter}\">\
+             <input type=\"hidden\" name=\"lang\" value=\"{lang}\">{full_work_hidden}\
+             <input type=\"hidden\" name=\"scope\" value=\"work\">\
+             <button type=\"submit\">Translate Whole Work</button></form></li>"
+        ));
+    }
+    out
 }

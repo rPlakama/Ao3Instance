@@ -337,11 +337,13 @@ pub async fn router(config: &Config, store: Store) -> Result<Router> {
         .route("/themes", get(themes::themes))
         .route("/themes/apply", post(themes::apply))
         .route("/themes/clear", post(themes::clear))
+        .route("/translation", get(translation::redirect_to_prefs))
         .route(
             "/session/translation",
             get(translation::prefs).post(translation::save),
         )
         .route("/session/translation/models", post(translation::models))
+        .route("/session/translation/jobs", get(translation::jobs_json))
         .route("/session/translation/clear", post(translation::clear))
         .route("/read/{id}/translate", post(translation::start))
         .route("/translate/{job}", get(translation::job))
