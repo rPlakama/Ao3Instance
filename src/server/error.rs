@@ -143,6 +143,21 @@ impl From<Error> for AppError {
             Error::SolverBodyCap => Self::Upstream(
                 "The local FlareSolverr returned an oversized response; it was discarded.".into(),
             ),
+            Error::TranslationDisabled => Self::Unavailable(
+                "Translation is disabled. Enable it on the Translation preferences page or set \
+                 AO3I_TRANSLATION=on."
+                    .into(),
+            ),
+            Error::TranslationUnavailable(message) => Self::Unavailable(format!(
+                "The translation provider is unavailable: {message}"
+            )),
+            Error::TranslationFailed(message) => {
+                Self::Upstream(format!("Translation failed: {message}"))
+            }
+            Error::TranslationRefused(message) => Self::Upstream(format!(
+                "The translation provider refused this chapter: {message}. Try a local engine or \
+                 another provider."
+            )),
         }
     }
 }

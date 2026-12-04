@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use super::chrome::{PageContext, layout};
 use super::escape;
 use crate::config::SolverMode;
-use crate::store::{HttpErrorRow, SolverEventRow};
+use crate::store::{HttpErrorRow, SolverEventRow, TranslationRunRow};
 use crate::time::format_utc;
 
 /// Everything the page renders, gathered by the handler.
@@ -22,6 +22,21 @@ pub struct DiagnosticsView<'a> {
     pub direction: Option<&'a str>,
     /// Cached works, so a logged `/works/<id>` path can link to the reader.
     pub cached_works: &'a HashSet<String>,
+    /// On-demand translation status (never carries the API key).
+    pub translation: Option<&'a TranslationDiagnostics<'a>>,
+}
+
+/// Translation state safe to display: no key, no provider body.
+pub struct TranslationDiagnostics<'a> {
+    pub allowed: bool,
+    pub enabled: bool,
+    pub engine: &'a str,
+    pub endpoint: &'a str,
+    pub model: &'a str,
+    pub key_configured: bool,
+    pub target: &'a str,
+    pub blocks_cached: i64,
+    pub runs: &'a [TranslationRunRow],
 }
 
 pub fn diagnostics_page(ctx: &PageContext, view: &DiagnosticsView<'_>) -> String {
@@ -69,6 +84,66 @@ pub fn diagnostics_page(ctx: &PageContext, view: &DiagnosticsView<'_>) -> String
          <li><form class=\"inline\" method=\"post\" action=\"/diagnostics/solver/clearance\">\
          <button type=\"submit\">Forget clearance</button></form></li></ul></div>",
     );
+
+    if let Some(translation) = view.translation {
+        body.push_str(
+            "<div class=\"listbox group\"><h3 class=\"heading\">Translation</h3>\
+             <div class=\"index group\"><p class=\"meta\">",
+        );
+        body.push_str(&format!(
+            "feature {} · target <code>{}</code> · engine <code>{}</code> · endpoint <code>{}</code>\
+             · model <code>{}</code> · API key {} · cached blocks {}",
+            if !translation.allowed {
+                "disabled by operator"
+            } else if translation.enabled {
+                "enabled"
+            } else {
+                "off"
+            },
+            escape(translation.target),
+            escape(translation.engine),
+            escape(translation.endpoint),
+            escape(if translation.model.is_empty() {
+                "-"
+            } else {
+                translation.model
+            }),
+            if translation.key_configured {
+                "configured (encrypted)"
+            } else {
+                "not set"
+            },
+            translation.blocks_cached,
+        ));
+        body.push_str("</p>");
+        if translation.runs.is_empty() {
+            body.push_str("<p class=\"meta\">No translation job has run yet.</p>");
+        } else {
+            body.push_str("<ul class=\"translation-runs-list\">");
+            for run in translation.runs {
+                body.push_str(&format!(
+                    "<li>{} · work <a href=\"/read/{}\">{}</a> ch. {} · {} · {} · {} ms ·                      {} block(s){}</li>",
+                    escape(&format_utc(run.at)),
+                    escape(&run.work_id),
+                    escape(&run.work_id),
+                    run.chapter_idx,
+                    escape(&run.target_lang),
+                    escape(&run.outcome),
+                    run.latency_ms,
+                    run.blocks,
+                    run.error
+                        .as_deref()
+                        .filter(|error| !error.is_empty())
+                        .map(|error| format!(" · {}", escape(error)))
+                        .unwrap_or_default(),
+                ));
+            }
+            body.push_str("</ul>");
+        }
+        body.push_str(
+            "<ul class=\"actions\"><li><a href=\"/session/translation\">Translation              preferences</a></li></ul></div></div>",
+        );
+    }
 
     body.push_str(
         "<h3 class=\"heading\">Recent HTTP failures</h3>\

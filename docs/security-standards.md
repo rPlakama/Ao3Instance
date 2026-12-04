@@ -236,21 +236,23 @@ POST (`otwarchive/app/controllers/muted/users_controller.rb:75-79`).
 | T2 | CSRF against us | malicious page posts to our routes | CSRF token + Origin check + SameSite; confirmation for public actions |
 | T3 | Session theft | cookie exfiltration | HttpOnly/Secure; short local session; AO3 jar encrypted and never exposed |
 | T4 | Secret leakage | logs, errors, JSON, traces | `Secret<T>` redaction; typed errors; serialization test |
-| T5 | SSRF | user-supplied URL fetched by the server | only AO3 host + fixed path shapes; no arbitrary URL fetch |
+| T5 | SSRF | user-supplied URL fetched by the server | AO3 is fetched only at fixed path shapes on the configured upstream. Translation is the one operator/user-configured egress: scheme/host/port validated, credentials/query/fragment refused, redirects not followed, loopback-only for local engines unless `AO3I_TRANSLATION_ALLOW_REMOTE`, HTTPS required for a remote host. No other arbitrary URL fetch exists. |
 | T6 | Replay / duplicate writes | retries, double clicks, reload | idempotency classes; intent log; server-unique mapping; no auto-retry for comments |
 | T7 | Abuse complaint / ban | bulk or repetitive posting | §9 rates, no batch, confirmation, kill switch, audit log |
 | T8 | Upstream drift | AO3 changes forms/routes | fixtures + route gate + `UpstreamChanged` outcome; disable rather than guess |
 | T9 | Supply chain | malicious crate | `cargo deny`, lockfile, dependency rule |
 | T10 | Local file exposure | other users on the host | `0600` key file, owner-only data dir (created `0700`; an existing one must be owner-owned and not group/world writable), owner checks (S5) |
+| T11 | Work-text egress to a translation provider | user enables an inference engine | off by default; local preset is the default; explicit `POST` to translate; per-host consent checkbox; `AO3I_TRANSLATION=off` kill switch; no AO3 cookies/CSRF on the translation client; provider errors redacted and truncated; API key encrypted with a purpose AAD and never rendered |
 
 ---
 
 ## 13. PR checklist
 
 - [ ] No new secret can reach a log, error string, or JSON body.
-- [ ] New secret at rest uses §3.2 with a purpose AAD.
+- [ ] New secret at rest uses §3.2 with a purpose AAD (translation keys use `AAD_TRANSLATION`).
 - [ ] New write path has a confirmation step and a `Killed`/`WriteDisabled` check.
 - [ ] New upstream call goes through the gateway and the governor.
+- [ ] New egress path is opt-in, covered in the threat model, and never carries an AO3 cookie, CSRF token or session header.
 - [ ] New parse site has a fixture and an outcome classifier.
 - [ ] No `unwrap` on a request path; no `allow` without a reason.
 - [ ] Tests cover the failure modes in `ao3-write-api.md` §6, not just the happy path.

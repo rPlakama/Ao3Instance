@@ -26,6 +26,7 @@ pub(super) fn top_navigation(
     let total = chapters.len();
     let is_multi_chapter = total > 1;
     let current = ctx.current;
+    let lang = lang_query(ctx);
     let mut out = String::from(
         "<h3 class=\"landmark heading\">Actions</h3>\
          <ul class=\"work navigation actions\">",
@@ -35,25 +36,25 @@ pub(super) fn top_navigation(
         if ctx.full_work {
             out.push_str(&format!(
                 "<li class=\"chapter bychapter\">\
-                 <a href=\"/read/{id}?chapter={current}\">Chapter by Chapter</a></li>"
+                 <a href=\"/read/{id}?chapter={current}{lang}\">Chapter by Chapter</a></li>"
             ));
         } else {
             out.push_str(&format!(
                 "<li class=\"chapter entire\">\
-                 <a href=\"/read/{id}?view_full_work=true\">Entire Work</a></li>"
+                 <a href=\"/read/{id}?view_full_work=true{lang}\">Entire Work</a></li>"
             ));
             if position > 0 {
                 let previous = chapters[position - 1].idx;
                 out.push_str(&format!(
                     "<li class=\"chapter previous\">\
-                     <a href=\"/read/{id}?chapter={previous}#workskin\">← Previous Chapter</a></li>"
+                     <a href=\"/read/{id}?chapter={previous}{lang}#workskin\">← Previous Chapter</a></li>"
                 ));
             }
             if position + 1 < total {
                 let next = chapters[position + 1].idx;
                 out.push_str(&format!(
                     "<li class=\"chapter next\">\
-                     <a href=\"/read/{id}?chapter={next}#workskin\">Next Chapter →</a></li>"
+                     <a href=\"/read/{id}?chapter={next}{lang}#workskin\">Next Chapter →</a></li>"
                 ));
             }
         }
@@ -74,6 +75,7 @@ pub(super) fn top_navigation(
                 },
             ));
         }
+        let lang_hidden = lang_hidden_input(ctx);
         out.push_str(&format!(
             "<li class=\"chapter dropdown\">\
              <button type=\"button\" data-dropdown-toggle aria-haspopup=\"true\" \
@@ -81,6 +83,7 @@ pub(super) fn top_navigation(
              <ul id=\"chapter_index\" class=\"expandable secondary menu\">\
              <li><form method=\"get\" action=\"/read/{id}\">\
              <label class=\"landmark\" for=\"selected_id\">Chapter</label>\
+             {lang_hidden}\
              <select id=\"selected_id\" name=\"chapter\">{options}</select>\
              <button type=\"submit\">Go</button></form></li>\
              </ul></li>"
@@ -92,6 +95,7 @@ pub(super) fn top_navigation(
     } else {
         out.push_str(&write_gate_item(ctx.write_gate));
     }
+    out.push_str(&translation_action(id, ctx));
 
     // AO3 order: bookmark, mark, comments, subscribe (`_work_header_navigation`).
     out.push_str("<li class=\"comments\"><a href=\"#comments\">Comments</a></li>");
@@ -103,10 +107,12 @@ pub(super) fn top_navigation(
         || inside_pct.to_string(),
         |pct| format!("{:.2}", pct.clamp(0.0, 100.0)),
     );
+    let progress_lang = lang_hidden_input(ctx);
     out.push_str(&format!(
         "<li class=\"save\"><form class=\"inline save-place\" method=\"post\" action=\"/progress\">\
          <input type=\"hidden\" name=\"work_id\" value=\"{id}\">\
          <input type=\"hidden\" name=\"chapter\" value=\"{current}\">\
+         {progress_lang}\
          <input type=\"hidden\" name=\"pct\" value=\"{save_pct}\">\
          <button type=\"submit\">Save Place</button></form></li>\
          <li class=\"refresh\"><form class=\"inline\" method=\"post\" action=\"/open\">\
@@ -352,5 +358,93 @@ fn kudos_module(work: &StoredWork, ctx: &ReadContext<'_>) -> String {
     format!(
         "<h3 class=\"landmark heading\">Kudos</h3>\
          <div id=\"kudos\"><p class=\"kudos\">{text}</p></div>"
+    )
+}
+
+/// `&amp;lang=pt-BR` while a translated view is active, else empty.
+fn lang_query(ctx: &ReadContext<'_>) -> String {
+    match ctx.translation {
+        Some(view) if view.showing => format!("&amp;lang={}", view.target.bcp47),
+        _ => String::new(),
+    }
+}
+
+/// Hidden `lang` field used by GET/POST forms so they return to the same view.
+fn lang_hidden_input(ctx: &ReadContext<'_>) -> String {
+    match ctx.translation {
+        Some(view) if view.showing => {
+            format!(
+                "<input type=\"hidden\" name=\"lang\" value=\"{}\">",
+                view.target.bcp47
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// Reader translation control: translate, continue, or toggle views.
+///
+/// The form is a POST (cost/egress is never triggered by a GET). When the
+/// feature is off nothing is rendered; when it is on but not configured, a
+/// single link points at the preferences page.
+fn translation_action(id: &str, ctx: &ReadContext<'_>) -> String {
+    let Some(view) = ctx.translation else {
+        return String::new();
+    };
+    if !view.allowed {
+        return String::new();
+    }
+    if !view.configured {
+        return "<li class=\"translation\"><a href=\"/session/translation\">Set up translation</a></li>"
+            .to_string();
+    }
+    if view.same_language {
+        return format!(
+            "<li class=\"translation muted\">Declared language is already {}</li>",
+            crate::render::escape(view.target.english)
+        );
+    }
+    let chapter = ctx.current;
+    let target = crate::render::escape(view.target.english);
+    let lang = view.target.bcp47;
+    let view_suffix = if ctx.full_work {
+        "&amp;view_full_work=true"
+    } else {
+        ""
+    };
+    if view.showing {
+        return format!(
+            "<li class=\"translation\"><a href=\"/read/{id}?chapter={chapter}{view_suffix}\
+             &amp;original=1\">Show original</a></li>"
+        );
+    }
+    if view.available {
+        return format!(
+            "<li class=\"translation\"><a href=\"/read/{id}?chapter={chapter}{view_suffix}\
+             &amp;lang={lang}\">Show translation ({lang})</a></li>"
+        );
+    }
+    let (done, total) = view.progress;
+    let percent = done
+        .min(total)
+        .saturating_mul(100)
+        .checked_div(total)
+        .unwrap_or(0);
+    let label = if done > 0 && done < total {
+        format!("Continue translation ({percent}%)")
+    } else {
+        format!("Translate to {target}")
+    };
+    let lang_hidden = if ctx.full_work {
+        "<input type=\"hidden\" name=\"view_full_work\" value=\"1\">"
+    } else {
+        ""
+    };
+    format!(
+        "<li class=\"translation\"><form class=\"inline\" method=\"post\" \
+         action=\"/read/{id}/translate\">\
+         <input type=\"hidden\" name=\"chapter\" value=\"{chapter}\">\
+         <input type=\"hidden\" name=\"lang\" value=\"{lang}\">{lang_hidden}\
+         <button type=\"submit\">{label}</button></form></li>"
     )
 }

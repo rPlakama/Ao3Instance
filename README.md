@@ -89,8 +89,21 @@ This is an unofficial project, not affiliated with or endorsed by the OTW.
   form, checked against AO3's limits and previewed locally, then sends exactly one
   `PATCH /works/<id>` — never retried. A cached work is re-fetched once afterwards
   so the reader shows the change; chapter text is not part of this editor.
+- **Translation (opt-in)** — a **Translation** tab under Preferences picks a
+  target language and either an inference engine (NanoGPT, Google AI Studio /
+  Gemini, Anthropic Claude, OpenCode Console, OpenRouter, any OpenAI-compatible
+  endpoint) or a local open-source model (Ollama/llama.cpp with TranslateGemma,
+  Hunyuan-MT, Tower+ or plamo, or LibreTranslate). The source language is the one
+  AO3 declares for the work. A chapter is translated only from the reader's
+  **Translate** button, one job at a time with progress and cancel; translated
+  blocks are cached in SQLite and reread offline, the original is never modified,
+  and the machine output is marked with a banner and a `lang` attribute. The
+  provider key is encrypted at rest, AO3 cookies never reach a provider, and
+  `AO3I_TRANSLATION=off` disables the whole path. See
+  [docs/translation-options.md](docs/translation-options.md).
 - **Diagnostics** — `/diagnostics` shows upstream HTTP failures, the request
-  governor and optional FlareSolverr state, without exposing cookies.
+  governor, optional FlareSolverr state and translation status, without exposing
+  cookies or provider keys.
 - **Optional FlareSolverr** — if the host already runs FlareSolverr, blocked
   reads and searches can be solved on demand (one page, hard cooldown and
   budget). It is never a build dependency and is never used for writes.
@@ -103,6 +116,9 @@ This is an unofficial project, not affiliated with or endorsed by the OTW.
 - Outbound HTTPS to `archiveofourown.org`.
 - *Optional:* a host-provided FlareSolverr service on loopback for Cloudflare
   challenges. The app builds, runs and passes tests without it.
+- *Optional:* a translation engine — an inference API key or a local model
+  service (Ollama, llama.cpp/LM Studio/vLLM, LibreTranslate). Also optional at
+  build and runtime; see [docs/translation-options.md](docs/translation-options.md).
 
 ## Build
 
@@ -177,6 +193,8 @@ All settings are environment variables with the `AO3I_` prefix:
 | `AO3I_MIN_SPACING_MS` | `2000` | floor between upstream requests |
 | `AO3I_FLARESOLVERR` | `auto` | `auto`, `on` or `off` for the optional solver |
 | `AO3I_FLARESOLVERR_URL` | `http://127.0.0.1:8191` | solver origin (loopback-only by default) |
+| `AO3I_TRANSLATION` | `on` | `on` \| `off`: allow the Translation tab and provider egress |
+| `AO3I_TRANSLATION_ALLOW_REMOTE` | `false` | permit a local engine on a non-loopback host |
 
 See [docs/operator.md](docs/operator.md) for the complete table, including HTTP
 diagnostics and FlareSolverr limits.
@@ -256,6 +274,15 @@ diagnostics and FlareSolverr limits.
   too. A timed-out create is reported as ambiguous — the work may already be live
   — so check your works list on AO3 before retrying; the app never retries a
   create itself.
+- Translation is a convenience, not a mirror: it translates only what you ask
+  for (one chapter per click), covers the chapter title, body and optionally the
+  notes — not the summary, tags, comments or series. The provider's quality and
+  content policy are outside this app's control; explicit scenes are commonly
+  refused by hosted engines, and the local engine is the reliable path for those.
+  The target language is global (not per work), switching engines keeps each
+  engine's cached blocks, and a refreshed chapter invalidates only its changed
+  paragraphs. Inference URLs require HTTPS unless loopback; local engines are
+  loopback-only unless `AO3I_TRANSLATION_ALLOW_REMOTE=true`.
 - Editing work metadata uses the same gate (write switch and signed-in session).
   Each save confirms locally and sends exactly one `PATCH /works/<id>`; the editor
   never touches chapter text. A timed-out edit is reported as unknown — the change

@@ -37,6 +37,11 @@ pub struct Config {
     pub log_http_errors: bool,
     /// Maximum rows retained in `http_error_log`.
     pub http_log_retention: i64,
+    /// Master permission for on-demand translation (egress to a provider).
+    pub translation_enabled: bool,
+    /// Permit a local translation service on a non-loopback host, and plaintext
+    /// HTTP for a remote endpoint.
+    pub translation_allow_remote: bool,
     /// Optional host-provided FlareSolverr fallback (Phase 2.5).
     pub solver: SolverConfig,
 }
@@ -110,6 +115,8 @@ impl Config {
         let mut db_file: Option<PathBuf> = None;
         let mut log_http_errors = true;
         let mut http_log_retention = consts::HTTP_ERROR_LOG_RETENTION;
+        let mut translation_enabled = true;
+        let mut translation_allow_remote = false;
         let mut solver_mode = SolverMode::Auto;
         let mut solver_url = consts::FLARESOLVERR_DEFAULT_URL.to_string();
         let mut solver_allow_remote = false;
@@ -218,6 +225,20 @@ impl Config {
                     })?;
                     min_request_spacing = Duration::from_millis(millis);
                 }
+                "TRANSLATION" => {
+                    translation_enabled = match value.trim().to_ascii_lowercase().as_str() {
+                        "on" | "auto" | "" => true,
+                        "off" => false,
+                        other => {
+                            return Err(Error::Config(format!(
+                                "AO3I_TRANSLATION expects on or off, got {other:?}"
+                            )));
+                        }
+                    };
+                }
+                "TRANSLATION_ALLOW_REMOTE" => {
+                    translation_allow_remote = parse_bool("AO3I_TRANSLATION_ALLOW_REMOTE", &value)?;
+                }
                 // Unknown AO3I_* keys are ignored: forward compatibility.
                 _ => {}
             }
@@ -250,6 +271,8 @@ impl Config {
             db_file,
             log_http_errors,
             http_log_retention,
+            translation_enabled,
+            translation_allow_remote,
             solver,
         })
     }
@@ -275,62 +298,67 @@ fn parse_solver_origin(value: &str, allow_remote: bool) -> Result<String> {
         )));
     }
 
-    let (host, port) = split_host_port(rest)?;
+    let (host, port) = split_host_port("AO3I_FLARESOLVERR_URL", rest)?;
     if port == Some(0) {
         return Err(Error::Config(
             "AO3I_FLARESOLVERR_URL port must not be zero".into(),
         ));
     }
-    if !allow_remote {
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback());
-        if !loopback {
-            return Err(Error::Config(format!(
-                "AO3I_FLARESOLVERR_URL host {host:?} is not loopback; \
-                 set AO3I_FLARESOLVERR_ALLOW_REMOTE=1 only if the service is \
-                 reachable on a private address"
-            )));
-        }
+    if !allow_remote && !is_loopback_host(host) {
+        return Err(Error::Config(format!(
+            "AO3I_FLARESOLVERR_URL host {host:?} is not loopback; \
+             set AO3I_FLARESOLVERR_ALLOW_REMOTE=1 only if the service is \
+             reachable on a private address"
+        )));
     }
 
     Ok(format!("{scheme}://{rest}"))
 }
 
+/// True for `localhost` or any IP address that is loopback.
+///
+/// Shared by the FlareSolverr and translation endpoint validators so both
+/// enforce the same loopback rule.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 /// Splits `host`, `host:port` or `[::1]:port` without a URL crate.
-fn split_host_port(rest: &str) -> Result<(&str, Option<u16>)> {
+///
+/// `name` is the variable being validated, so error messages stay actionable
+/// for both the solver and translation settings.
+pub(crate) fn split_host_port<'a>(name: &str, rest: &'a str) -> Result<(&'a str, Option<u16>)> {
     if let Some(stripped) = rest.strip_prefix('[') {
         let Some(end) = stripped.find(']') else {
             return Err(Error::Config(format!(
-                "AO3I_FLARESOLVERR_URL has an unterminated IPv6 host: {rest:?}"
+                "{name} has an unterminated IPv6 host: {rest:?}"
             )));
         };
         let host = &stripped[..end];
         let remainder = &stripped[end + 1..];
         let port = match remainder.strip_prefix(':') {
-            Some(port) => Some(parse_port(port)?),
+            Some(port) => Some(parse_port(name, port)?),
             None if remainder.is_empty() => None,
             None => {
                 return Err(Error::Config(format!(
-                    "AO3I_FLARESOLVERR_URL has trailing characters: {remainder:?}"
+                    "{name} has trailing characters: {remainder:?}"
                 )));
             }
         };
         return Ok((host, port));
     }
     match rest.split_once(':') {
-        Some((host, port)) => Ok((host, Some(parse_port(port)?))),
+        Some((host, port)) => Ok((host, Some(parse_port(name, port)?))),
         None => Ok((rest, None)),
     }
 }
 
-fn parse_port(port: &str) -> Result<u16> {
-    port.parse::<u16>().map_err(|_| {
-        Error::Config(format!(
-            "AO3I_FLARESOLVERR_URL has an invalid port: {port:?}"
-        ))
-    })
+fn parse_port(name: &str, port: &str) -> Result<u16> {
+    port.parse::<u16>()
+        .map_err(|_| Error::Config(format!("{name} has an invalid port: {port:?}")))
 }
 
 fn parse_bool(name: &str, value: &str) -> Result<bool> {
@@ -389,6 +417,11 @@ mod tests {
             "structured HTTP diagnostics are on by default"
         );
         assert_eq!(c.http_log_retention, consts::HTTP_ERROR_LOG_RETENTION);
+        assert!(
+            c.translation_enabled,
+            "translation is allowed, but preferences start disabled"
+        );
+        assert!(!c.translation_allow_remote);
         assert!(c.user_agent.starts_with("AO3Instance/"));
     }
 
@@ -542,6 +575,31 @@ mod tests {
             Config::from_pairs([
                 ("XDG_CONFIG_HOME", "/tmp/x-dir"),
                 ("AO3I_MIN_SPACING_MS", "fast"),
+            ]),
+            Err(Error::Config(_))
+        ));
+    }
+
+    #[test]
+    fn translation_knobs_are_strict() {
+        assert!(!cfg(&[("AO3I_TRANSLATION", "off")]).translation_enabled);
+        assert!(cfg(&[("AO3I_TRANSLATION", "auto")]).translation_enabled);
+        assert!(cfg(&[("AO3I_TRANSLATION", "on")]).translation_enabled);
+        assert!(
+            matches!(
+                Config::from_pairs([
+                    ("XDG_CONFIG_HOME", "/tmp/x-dir"),
+                    ("AO3I_TRANSLATION", "sometimes"),
+                ]),
+                Err(Error::Config(_))
+            ),
+            "unknown values must be rejected"
+        );
+        assert!(cfg(&[("AO3I_TRANSLATION_ALLOW_REMOTE", "1")]).translation_allow_remote);
+        assert!(matches!(
+            Config::from_pairs([
+                ("XDG_CONFIG_HOME", "/tmp/x-dir"),
+                ("AO3I_TRANSLATION_ALLOW_REMOTE", "maybe"),
             ]),
             Err(Error::Config(_))
         ));

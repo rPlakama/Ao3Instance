@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::server::AppState;
 use crate::server::error::{AppError, Handled};
+use crate::translate::languages;
 
 #[derive(Deserialize)]
 pub(in crate::server) struct AutoProgressForm {
@@ -35,6 +36,8 @@ pub(in crate::server) struct ProgressForm {
     work_id: String,
     chapter: i64,
     pct: Option<f64>,
+    /// Preserve a translated view across the redirect.
+    lang: Option<String>,
 }
 
 pub(in crate::server) async fn save_progress(
@@ -43,9 +46,15 @@ pub(in crate::server) async fn save_progress(
 ) -> Handled<Redirect> {
     let pct = form.pct.filter(|v| v.is_finite()).unwrap_or(0.0);
     store_progress(&state, &form.work_id, form.chapter, pct).await?;
+    let lang = form
+        .lang
+        .as_deref()
+        .and_then(languages::by_code)
+        .map(|language| format!("&lang={}", language.bcp47))
+        .unwrap_or_default();
     Ok(Redirect::to(&format!(
-        "/read/{}?chapter={}",
-        form.work_id, form.chapter
+        "/read/{}?chapter={}{}",
+        form.work_id, form.chapter, lang
     )))
 }
 

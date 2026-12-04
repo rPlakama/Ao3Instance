@@ -23,6 +23,7 @@ use crate::config::SolverMode;
 use crate::consts;
 use crate::crypto::AAD_SOLVER;
 use crate::error::Error as CoreError;
+use crate::render;
 use crate::render::{DiagnosticsView, NavSection, diagnostics_page};
 use crate::time::now_secs;
 
@@ -236,7 +237,12 @@ async fn record_failure(
         | CoreError::SolverUnavailable(_)
         | CoreError::SolverCaptcha
         | CoreError::SolverFailed(_)
-        | CoreError::SolverBodyCap => None,
+        | CoreError::SolverBodyCap
+        // Translation never reaches the solver; listed so enum drift is explicit.
+        | CoreError::TranslationDisabled
+        | CoreError::TranslationUnavailable(_)
+        | CoreError::TranslationFailed(_)
+        | CoreError::TranslationRefused(_) => None,
     };
     state
         .store
@@ -298,6 +304,22 @@ pub(super) async fn diagnostics(
         .store
         .solves_since(now_secs().saturating_sub(3_600))
         .await?;
+    let translation_config = state.translation.read().await.clone();
+    let translation_engine = translation_config.display();
+    let translation_endpoint = translation_config.endpoint_host();
+    let translation_runs = state.store.recent_translation_runs(5).await?;
+    let translation_blocks = state.store.count_translation_blocks().await?;
+    let translation = render::TranslationDiagnostics {
+        allowed: state.translation_allowed,
+        enabled: translation_config.enabled,
+        engine: &translation_engine,
+        endpoint: &translation_endpoint,
+        model: translation_config.model.trim(),
+        key_configured: translation_config.api_key.is_some(),
+        target: translation_config.target.bcp47,
+        blocks_cached: translation_blocks,
+        runs: &translation_runs,
+    };
     let page =
         super::page_context(&state, "Diagnostics — AO3Instance", NavSection::Diagnostics).await;
     let view = DiagnosticsView {
@@ -311,6 +333,7 @@ pub(super) async fn diagnostics(
         solves_last_hour,
         direction,
         cached_works: &cached_works,
+        translation: Some(&translation),
     };
     Ok(Html(diagnostics_page(&page, &view)))
 }
@@ -379,7 +402,12 @@ fn outcome_for(error: &CoreError) -> &'static str {
         | CoreError::BlockedByEdge { .. }
         | CoreError::UpstreamChanged(_)
         | CoreError::SolverFailed(_)
-        | CoreError::SolverBodyCap => "failed",
+        | CoreError::SolverBodyCap
+        // Translation never reaches the solver; listed so enum drift is explicit.
+        | CoreError::TranslationDisabled
+        | CoreError::TranslationUnavailable(_)
+        | CoreError::TranslationFailed(_)
+        | CoreError::TranslationRefused(_) => "failed",
     }
 }
 

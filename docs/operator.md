@@ -10,6 +10,9 @@ This page is for whoever runs it.
 - Outbound HTTPS to archiveofourown.org (and to the sandbox if `AO3I_BASE_URL` is set).
 - *Optional:* a host-provided FlareSolverr service for edge challenges. It is
   **not** a build dependency: the app works, builds and tests with it absent.
+- *Optional:* a translation engine — an inference API key, or a local service
+  (Ollama, llama.cpp/LM Studio/vLLM, LibreTranslate). Also not a build
+  dependency; see [Translation](#translation-opt-in).
 
 ## Run
 
@@ -43,6 +46,8 @@ and must not be exposed to the open internet as-is.
 | `AO3I_FLARESOLVERR_ALLOW_REMOTE` | `false` | permit a non-loopback solver host (container/bridge) |
 | `AO3I_FLARESOLVERR_SEND_COOKIES` | `true` | send the AO3 cookie jar to the local solver |
 | `AO3I_FLARESOLVERR_MAX_TIMEOUT_MS` | `60000` | challenge-solving budget, `5000..=180000` |
+| `AO3I_TRANSLATION` | `on` | `on` \| `off`: allow the Translation preferences and any provider egress |
+| `AO3I_TRANSLATION_ALLOW_REMOTE` | `false` | permit a local engine on a non-loopback host (container/bridge) and plaintext HTTP to a private remote |
 
 `AO3I_KEY_FILE` and `AO3I_DATA_DIR` cannot be set from a `.env` for security
 reasons; the app reads environment variables only.
@@ -82,6 +87,60 @@ Limits and behaviour:
   the service is absent and re-probes periodically, `on` also warns about it in
   `/diagnostics`.
 
+## Translation (opt-in)
+
+The **Translation** tab under Preferences (`/session/translation`) chooses a
+target language and one of two engine families:
+
+- **Inference** — an LLM API: NanoGPT, Google AI Studio/Gemini, Anthropic Claude,
+  OpenCode Console, OpenRouter or any OpenAI-compatible endpoint. The provider
+  key is encrypted with the app key and purpose AAD, and is never shown again.
+- **Local** — an open-source model served by Ollama/llama.cpp/LM Studio/vLLM, or
+  a self-hosted LibreTranslate. No model is downloaded, spawned or bundled by
+  AO3Instance.
+
+The source language is the one AO3 declares for the work (`works.language`), so
+there is nothing to configure for the source side. The default target is
+Brazilian Portuguese; change it on the page. The feature starts disabled.
+
+Typical local setup:
+
+```sh
+ollama pull translategemma:4b
+# Preferences → Translation: engine "Ollama (local)",
+# endpoint http://127.0.0.1:11434/v1, model translategemma:4b
+
+# or
+pip install libretranslate
+libretranslate --load-only en,pt
+# engine "LibreTranslate (local)", endpoint http://127.0.0.1:5000
+```
+
+See [translation-options.md](translation-options.md) for the full option table,
+recommended combinations and model sizes.
+
+Rules and limits:
+
+- Translation runs only when you press **Translate** in the reader (a `POST`).
+  `GET` never calls a provider; cached translations can auto-show per
+  preference. One job runs at a time; the progress page refreshes every two
+  seconds and supports **Cancel**. Finished blocks are stored in SQLite, so a
+  failure, cancel or restart resumes from the first missing block.
+- The translation client has **no AO3 cookie jar**: chapter text is never sent
+  with your session, CSRF token or AO3 identity.
+- The original cached chapter is never modified; `?original=1` always returns
+  the source. Machine output is marked with a banner and `lang` attribute.
+- An inference endpoint must use HTTPS unless it is loopback. A local engine
+  must be loopback unless `AO3I_TRANSLATION_ALLOW_REMOTE=true`; never expose a
+  local inference/LibreTranslate port to a network (they usually have no auth).
+- Inference to a non-loopback host requires an explicit consent checkbox; the
+  consent is recorded per host. Changing hosts requires confirming again.
+- `AO3I_TRANSLATION=off` is the kill switch: the page becomes read-only and
+  start/test requests are refused. `/diagnostics` shows the engine, endpoint
+  host, model, cached block count and the last runs (never the key or text).
+- Cached translations are cleared from the preferences page; the run ledger keeps
+  the last 200 attempts (blocks, characters, latency, outcome, redacted error).
+
 ## Pages
 
 `/` AO3-shaped home (favorites, cached news, continue reading, open-work box; 30-min cached) ·
@@ -93,6 +152,13 @@ Limits and behaviour:
 own `/users/<login>/works[/drafts]` (30-min cached, offline notice, `?page=N`,
 `?refresh=1`; drafts warn that AO3 deletes unposted drafts after ~29 days; posted rows
 offer **Edit Work** when writes are enabled) ·
+`/session/translation` the Translation preferences tab (target language,
+inference or local engine, endpoint/model/key, glossary, "Save & test
+translation", cached blocks, recent runs) ·
+`/read/{id}?lang=<tag>` a cached machine translation of the reader (banner,
+"Show original"; translate/continue button otherwise) ·
+`/translate/{job}` progress page for the one running translation job (cancel,
+retry on failure; redirects to the reader when done) ·
 `/my/works/<id>/chapters` one work's chapter manager: AO3's own chapter index from
 `/works/<id>/navigate` (signed-in, 30-min cached, `?refresh=1`) with chapter titles and
 dates, plus Edit/Add Chapter links when writes are enabled ·

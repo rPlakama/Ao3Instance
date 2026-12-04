@@ -6,6 +6,10 @@ use crate::store::StoredChapter;
 
 /// Renders one `ammonia`-sanitized chapter directly inline inside `#chapters`
 /// (matching `otwarchive/app/views/chapters/_chapter.html.erb`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reader chapter layout flags are independent and callers pass literals"
+)]
 pub(super) fn render_chapter_inline(
     work_id: &str,
     chapter: &StoredChapter,
@@ -14,6 +18,7 @@ pub(super) fn render_chapter_inline(
     chapter_total: i64,
     resume_pct: Option<f64>,
     is_first_rendered: bool,
+    translation_lang: Option<&str>,
 ) -> String {
     let resume_exact = resume_pct
         .filter(|pct| pct.is_finite())
@@ -30,12 +35,18 @@ pub(super) fn render_chapter_inline(
         .is_some_and(|title| !title.trim().is_empty());
     let show_heading = total > 1 || has_title;
 
+    let lang_attr = translation_lang
+        .map(|lang| format!(" lang=\"{lang}\" data-translated=\"1\""))
+        .unwrap_or_default();
     let mut out = format!(
         "<div class=\"chapter\" id=\"chapter-{idx}\" data-work-id=\"{work_id}\" \
          data-chapter=\"{idx}\" data-total-chapters=\"{chapter_total}\" \
-         data-resume=\"{resume_int}\" data-resume-exact=\"{resume_exact:.2}\"{resume_target_attr}>",
+         data-resume=\"{resume_int}\" data-resume-exact=\"{resume_exact:.2}\"{resume_target_attr}{lang_attr}>",
         idx = chapter.idx,
     );
+    let lang_suffix = translation_lang
+        .map(|lang| format!("&amp;lang={lang}"))
+        .unwrap_or_default();
     if show_heading {
         let title_suffix = chapter
             .title
@@ -45,7 +56,7 @@ pub(super) fn render_chapter_inline(
             .map_or_else(String::new, |title| format!(": {}", escape(title)));
         out.push_str(&format!(
             "<div class=\"chapter preface group\">\
-             <h3 class=\"title\"><a href=\"/read/{work_id}?chapter={idx}\">Chapter {number}</a>{title_suffix}</h3>\
+             <h3 class=\"title\"><a href=\"/read/{work_id}?chapter={idx}{lang_suffix}\">Chapter {number}</a>{title_suffix}</h3>\
              </div>",
             idx = chapter.idx,
         ));
@@ -82,13 +93,23 @@ pub(super) fn render_chapter_inline(
 }
 
 /// Standalone sanitized chapter document served by `/read/{id}/chapter/{idx}`.
-pub fn chapter_document(work_title: &str, chapter: &StoredChapter, skin: &str) -> String {
+pub fn chapter_document(
+    work_title: &str,
+    chapter: &StoredChapter,
+    skin: &str,
+    translation_lang: Option<&str>,
+) -> String {
     let skin = if is_builtin_skin(skin) {
         skin
     } else {
         "default"
     };
     let mut body = String::new();
+    if let Some(lang) = translation_lang {
+        body.push_str(&format!(
+            "<p class=\"translation-banner\">Machine translation into <code>{lang}</code> ·              not the author's words.</p>"
+        ));
+    }
     body.push_str("<div class=\"userstuff\">");
     body.push_str(&sanitize(&chapter.body_html));
     body.push_str("</div>");
@@ -101,8 +122,9 @@ pub fn chapter_document(work_title: &str, chapter: &StoredChapter, skin: &str) -
             sanitize(notes)
         ));
     }
+    let lang_code = translation_lang.unwrap_or("en");
     format!(
-        "<!DOCTYPE html><html lang=\"en\" data-skin=\"{skin}\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html lang=\"{lang_code}\" data-skin=\"{skin}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{} — chapter</title><style>\
          :root{{color-scheme:light;}} \

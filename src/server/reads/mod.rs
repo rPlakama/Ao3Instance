@@ -24,6 +24,7 @@ use crate::error::Error;
 use crate::render;
 use crate::render::NavSection;
 use crate::store::sha256_hex;
+use crate::translate::{self, ChapterSource, languages};
 
 pub(super) use comments::load_comments;
 pub(super) use progress::{auto_progress, save_progress};
@@ -317,6 +318,10 @@ pub(super) struct ReadQuery {
     notice: Option<String>,
     /// Render the cached AO3 comment thread (`?show_comments=1`).
     show_comments: Option<String>,
+    /// Target language for a translated view (`?lang=pt-BR`).
+    lang: Option<String>,
+    /// Force the original text even when a translation is cached (`?original=1`).
+    original: Option<String>,
 }
 
 /// AO3's boolean query params accept `true` (and the usual spellings).
@@ -484,6 +489,111 @@ pub(super) async fn read_work(
         None
     };
     let comment_as = if can_write { snap.pseud_name } else { None };
+
+    // Translation: the source language is the one AO3 declares for the work.
+    // Nothing is translated here; only cached blocks are used.
+    let translation_config = state.translation.read().await.clone();
+    let requested_lang = match query
+        .lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        Some(code) => Some(languages::by_code(code).ok_or_else(|| {
+            AppError::BadRequest(format!("Unknown translation language {code:?}."))
+        })?),
+        None => None,
+    };
+    let target = requested_lang.unwrap_or(translation_config.target);
+    let feature_ready = state.translation_allowed && translation_config.enabled;
+    let same_language = work
+        .language
+        .as_deref()
+        .is_some_and(|declared| target.matches_declared(declared));
+    let force_original = is_truthy(query.original.as_deref());
+    let want_translated = feature_ready
+        && !same_language
+        && !force_original
+        && (requested_lang.is_some() || translation_config.auto_show);
+    let mut rendered_chapters = chapters.clone();
+    let mut translated_indexes: Vec<i64> = Vec::new();
+    let mut current_progress = (0usize, 0usize);
+    let mut current_available = false;
+    let mut cached_at: Option<i64> = None;
+    if feature_ready && !same_language {
+        let wanted: Vec<i64> = if full_work {
+            chapters.iter().map(|chapter| chapter.idx).collect()
+        } else {
+            vec![current]
+        };
+        for chapter_idx in wanted {
+            let Some(chapter) = chapters.iter().find(|chapter| chapter.idx == chapter_idx) else {
+                continue;
+            };
+            let source = ChapterSource {
+                declared_language: work.language.clone(),
+                title: chapter.title.clone(),
+                body_html: render::sanitize(&chapter.body_html),
+                notes_html: chapter
+                    .notes_html
+                    .as_deref()
+                    .filter(|notes| !notes.trim().is_empty())
+                    .map(render::sanitize),
+            };
+            let cached_blocks = state
+                .store
+                .get_translation_blocks(
+                    &id,
+                    chapter_idx,
+                    target.bcp47,
+                    &translation_config.engine_key(),
+                )
+                .await?;
+            let Ok(plan) =
+                translate::plan(&source, translation_config.translate_notes, &cached_blocks)
+            else {
+                continue;
+            };
+            if chapter_idx == current {
+                current_progress = (plan.translated_blocks(), plan.total_blocks());
+                current_available = plan.complete();
+            }
+            if want_translated
+                && plan.complete()
+                && let Some(assembly) = translate::assemble(&plan)
+            {
+                if let Some(rendered) = rendered_chapters
+                    .iter_mut()
+                    .find(|chapter| chapter.idx == chapter_idx)
+                {
+                    if let Some(title) = assembly.title {
+                        rendered.title = Some(title);
+                    }
+                    rendered.body_html = assembly.body_html;
+                    if let Some(notes) = assembly.notes_html {
+                        rendered.notes_html = Some(notes);
+                    }
+                }
+                translated_indexes.push(chapter_idx);
+                cached_at = Some(cached_at.unwrap_or(0).max(assembly.created_at));
+            }
+        }
+    }
+    let showing = want_translated && !translated_indexes.is_empty();
+    let engine_label = translation_config.display();
+    let translation_view =
+        (feature_ready || requested_lang.is_some()).then(|| render::TranslationView {
+            target,
+            engine_label: &engine_label,
+            showing,
+            available: current_available,
+            progress: current_progress,
+            same_language,
+            configured: translation_config.enabled,
+            allowed: state.translation_allowed,
+            auto_show: translation_config.auto_show,
+            cached_at,
+        });
     let page = super::page_context(
         &state,
         &format!("{} — AO3Instance", work.title),
@@ -493,7 +603,7 @@ pub(super) async fn read_work(
     Ok(Html(render::read_page(
         &page,
         &work,
-        &chapters,
+        &rendered_chapters,
         &render::ReadContext {
             current,
             progress,
@@ -513,6 +623,8 @@ pub(super) async fn read_work(
             comment_page_path: Some(comment_page_path.as_str()),
             comment_scope_key: Some(comment_scope_key.as_str()),
             viewer_account: (!snap.account.is_empty()).then_some(snap.account.as_str()),
+            translation: translation_view.as_ref(),
+            translated_indexes: &translated_indexes,
         },
     )))
 }
@@ -520,6 +632,8 @@ pub(super) async fn read_work(
 #[derive(Deserialize)]
 pub(super) struct ChapterQuery {
     skin: Option<String>,
+    /// Serve the cached translation when `?lang=pt-BR` is present.
+    lang: Option<String>,
 }
 
 pub(super) async fn read_chapter(
@@ -534,7 +648,57 @@ pub(super) async fn read_chapter(
         .find(|chapter| chapter.idx == idx)
         .ok_or(AppError::NotFound)?;
     let skin = query.skin.as_deref().unwrap_or("default");
-    let mut response = Html(render::chapter_document(&work.title, chapter, skin)).into_response();
+    let mut chapter_owned = chapter.clone();
+    let mut translated_lang = None;
+    let requested_lang = match query
+        .lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        Some(code) => Some(languages::by_code(code).ok_or_else(|| {
+            AppError::BadRequest(format!("Unknown translation language {code:?}."))
+        })?),
+        None => None,
+    };
+    if let Some(code) = requested_lang {
+        let config = state.translation.read().await.clone();
+        if state.translation_allowed
+            && config.enabled
+            && !code.matches_declared(work.language.as_deref().unwrap_or(""))
+        {
+            let source = ChapterSource {
+                declared_language: work.language.clone(),
+                title: chapter.title.clone(),
+                body_html: render::sanitize(&chapter.body_html),
+                notes_html: chapter.notes_html.as_deref().map(render::sanitize),
+            };
+            let cached = state
+                .store
+                .get_translation_blocks(&id, idx, code.bcp47, &config.engine_key())
+                .await?;
+            if let Ok(plan) = translate::plan(&source, config.translate_notes, &cached)
+                && plan.complete()
+                && let Some(assembly) = translate::assemble(&plan)
+            {
+                if let Some(title) = assembly.title {
+                    chapter_owned.title = Some(title);
+                }
+                chapter_owned.body_html = assembly.body_html;
+                if let Some(notes) = assembly.notes_html {
+                    chapter_owned.notes_html = Some(notes);
+                }
+                translated_lang = Some(code.bcp47);
+            }
+        }
+    }
+    let mut response = Html(render::chapter_document(
+        &work.title,
+        &chapter_owned,
+        skin,
+        translated_lang,
+    ))
+    .into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,

@@ -817,3 +817,43 @@ Every task below must preserve the repository's existing contracts:
   - [ ] `scripts/check-no-solver-build-dep.sh` (§2.5.9) — `Cargo.toml`, `Cargo.lock`, `flake.nix`, `flake.lock`, and the `nix build` closure stay solver-free
   - [ ] Modularity check (`wc -l src/**/*.rs` — confirm every file ≤ 800 LOC).
   - [ ] Manual browser walkthrough: verify visual 1:1 parity across Light & Reversi themes on desktop and mobile viewports (splash, login dropdown, `/users/login`, `/works` with filter sidebar, `/read/{id}` with chapter iframe & comment box, 403 challenge card with solver ready/absent, `/dashboard`, `/audit`, `/diagnostics` including the Solver panel).
+
+---
+
+## Phase 6: On-Demand Translation (2026-12-03)
+
+Owner request: a **Translation** preferences tab that uses the language AO3
+declares for the work, with a selectable target and two engine families
+(inference API or local open-source model). Design and rationale live in
+`docs/adr/0009-translation.md`; the option research lives in
+`docs/translation-options.md`.
+
+- [x] **6.1 Preference tab** — `/session/translation` with the shared
+  Session/Appearance/Translation tab strip, target-language table, engine
+  presets (NanoGPT, OpenCode, Gemini/AI Studio, Claude, OpenRouter, custom
+  OpenAI-compatible, Ollama, llama.cpp/LM Studio/vLLM, LibreTranslate), encrypted
+  API key, glossary, chunk size, notes/auto-show, "Save & test translation" and
+  "Clear cached translations". `AO3I_TRANSLATION=off` is the operator kill
+  switch; `AO3I_TRANSLATION_ALLOW_REMOTE` opts into a non-loopback local engine.
+- [x] **6.2 Three wire protocols** — OpenAI Chat Completions, Gemini
+  `generateContent`, LibreTranslate; no new crates; batch segment markers with
+  retry/fallback; output re-sanitized.
+- [x] **6.3 Storage** — `migrations/0015_translation.sql` with
+  `translation_blocks` (SHA-256 of the sanitized source block) and
+  `translation_runs` (bounded ledger); `src/store/translations.rs`.
+- [x] **6.4 Reader** — `?lang=<tag>`, `?original=1`, auto-show of cached views,
+  translate/continue/Show original controls, `lang` attribute, machine-translation
+  banner, `lang` preserved across chapter/entire-work/progress links, standalone
+  chapter document.
+- [x] **6.5 Jobs** — explicit POST start, one job at a time, progress page with
+  `meta refresh`, cancel, per-batch persistence and resume after failure/restart.
+- [x] **6.6 Security** — no AO3 cookie jar on the translation client, endpoint
+  validation (HTTPS unless loopback, loopback-only local unless allow-remote),
+  per-host inference consent, `AAD_TRANSLATION` key encryption, redacted errors,
+  T5/T11 updates in `docs/security-standards.md`.
+- [x] **6.7 Tests** — unit tests for language/HTML/prompt/config/engines/jobs and
+  `tests/translation.rs` covering preferences, key redaction, OpenAI/Google/Libre
+  adapters, caching, toggles, full-work mixing, failures, resume, same-language,
+  consent, validation and the operator switch; wiring test updated.
+- [x] **6.8 Docs** — ADR-0009, translation-options, operator guide, README,
+  security standards.

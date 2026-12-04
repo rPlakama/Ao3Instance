@@ -2909,3 +2909,87 @@ pre.preview {
         grid-template-columns: 1fr;
     }
 }
+
+/* ---------- Translation preferences, progress and reader banner ---------- */
+
+ul.navigation.actions.preferences-tabs {
+    justify-content: flex-start;
+    margin: 0 0 1.1em;
+    padding-bottom: 0.55em;
+    border-bottom: 1px solid var(--ao3-border);
+}
+
+ul.navigation.actions.preferences-tabs li.active > span.current {
+    background: var(--ao3-red);
+    border-color: var(--ao3-red-dark);
+    color: var(--ao3-accent-hover-text);
+}
+
+details.preset-hints {
+    margin-top: 0.4em;
+    font-size: 0.9em;
+}
+
+details.preset-hints ul {
+    margin: 0.3em 0 0.6em 1.2em;
+    padding: 0;
+}
+
+p.translation-progress {
+    height: 0.95em;
+    margin: 0.7em 0 0.45em;
+    background: var(--ao3-surface);
+    border: 1px solid var(--ao3-border-mid);
+    border-radius: 0.5em;
+    overflow: hidden;
+}
+
+p.translation-progress > span {
+    display: block;
+    height: 100%;
+    background: var(--ao3-red);
+    transition: width 0.3s ease;
+}
+
+table.translation-runs {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.88em;
+    margin: 0.3em 0 1.2em;
+}
+
+table.translation-runs th,
+table.translation-runs td {
+    text-align: left;
+    vertical-align: top;
+    padding: 0.3em 0.45em;
+    border-bottom: 1px solid var(--ao3-border);
+}
+
+table.translation-runs th {
+    background: var(--ao3-surface);
+    font-weight: 700;
+}
+
+.translation-status .index.group {
+    padding: 0.2em 0.6em;
+}
+
+.translation-banner {
+    margin: 0.75em 0;
+    padding: 0.55em 0.9em;
+    border-left: 4px solid var(--ao3-red);
+    background: var(--ao3-surface-soft);
+    font-size: 0.92em;
+}
+
+.translation-banner p {
+    margin: 0.2em 0;
+}
+
+@media (max-width: 700px) {
+    table.translation-runs {
+        display: block;
+        overflow-x: auto;
+    }
+}

@@ -18,6 +18,7 @@ use crate::render::chrome::{PageContext, layout_with_class};
 use crate::render::components::flash_notice;
 use crate::render::{escape, sanitize};
 use crate::store::{CommentSetInfo, StoredChapter, StoredWork};
+use crate::translate::Language;
 
 pub use chapter::chapter_document;
 
@@ -54,6 +55,27 @@ impl WriteGate {
     }
 }
 
+/// Translation state for one reader request.
+///
+/// `showing` means the page is currently rendering cached translated text;
+/// `available` means the current chapter has a complete cached translation;
+/// `progress` is the current chapter's cached/total block count (for the
+/// "Continue translation (60%)" button).
+pub struct TranslationView<'a> {
+    pub target: &'static Language,
+    /// "NanoGPT (Inference ...) · model"; never a key.
+    pub engine_label: &'a str,
+    pub showing: bool,
+    pub available: bool,
+    pub progress: (usize, usize),
+    pub same_language: bool,
+    pub configured: bool,
+    pub allowed: bool,
+    pub auto_show: bool,
+    /// Newest cached block used by this page, when translated text is shown.
+    pub cached_at: Option<i64>,
+}
+
 /// Everything the reader needs that is not the work itself.
 pub struct ReadContext<'a> {
     pub current: i64,
@@ -86,6 +108,10 @@ pub struct ReadContext<'a> {
     pub comment_scope_key: Option<&'a str>,
     /// Signed-in AO3 login, when known: enables edit/delete on own comments.
     pub viewer_account: Option<&'a str>,
+    /// Translation controls and banner, when translation is on for this request.
+    pub translation: Option<&'a TranslationView<'a>>,
+    /// Chapter indexes rendered from cached translations (for `lang` attributes).
+    pub translated_indexes: &'a [i64],
 }
 
 pub fn read_page(
@@ -144,6 +170,11 @@ pub fn read_page(
     body.push_str(&nav::top_navigation(
         &id, chapters, position, inside_pct, ctx,
     ));
+    if let Some(view) = ctx.translation
+        && view.showing
+    {
+        body.push_str(&translation_banner(&id, chapters, ctx, view));
+    }
     body.push_str(&meta::work_meta_box(
         &id,
         work,
@@ -177,6 +208,7 @@ pub fn read_page(
     if ctx.full_work && !chapters.is_empty() {
         for (index, candidate) in chapters.iter().enumerate() {
             let resume = ctx.resume_pct.filter(|_| candidate.idx == ctx.current);
+            let translated = ctx.translated_indexes.contains(&candidate.idx);
             body.push_str(&chapter::render_chapter_inline(
                 &id,
                 candidate,
@@ -185,12 +217,14 @@ pub fn read_page(
                 chapter_total,
                 resume,
                 index == 0,
+                translated_lang(ctx, translated),
             ));
         }
     } else {
         match chapter {
             Some(candidate) => {
                 let resume = ctx.resume_pct.filter(|_| candidate.idx == ctx.current);
+                let translated = ctx.translated_indexes.contains(&candidate.idx);
                 body.push_str(&chapter::render_chapter_inline(
                     &id,
                     candidate,
@@ -199,6 +233,7 @@ pub fn read_page(
                     chapter_total,
                     resume,
                     true,
+                    translated_lang(ctx, translated),
                 ));
             }
             None => body.push_str(
@@ -217,6 +252,50 @@ pub fn read_page(
         crate::render::READER_JS_HASH
     ));
     layout_with_class(page, "works-show", &body)
+}
+
+fn translated_lang<'a>(ctx: &'a ReadContext<'_>, translated: bool) -> Option<&'a str> {
+    translated
+        .then(|| ctx.translation.map(|view| view.target.bcp47))
+        .flatten()
+}
+
+/// Banner above the chapters when cached translated text is being rendered.
+fn translation_banner(
+    id: &str,
+    chapters: &[StoredChapter],
+    ctx: &ReadContext<'_>,
+    view: &TranslationView<'_>,
+) -> String {
+    let target = crate::render::escape(&format!("{} ({})", view.target.english, view.target.bcp47));
+    let cached = view
+        .cached_at
+        .filter(|at| *at > 0)
+        .map(|at| format!(" · cached {}", crate::time::format_utc(at)))
+        .unwrap_or_default();
+    let count =
+        if ctx.full_work && !chapters.is_empty() && ctx.translated_indexes.len() < chapters.len() {
+            format!(
+                " · {} of {} rendered chapters translated",
+                ctx.translated_indexes.len(),
+                chapters.len()
+            )
+        } else {
+            String::new()
+        };
+    let toggle = if ctx.full_work {
+        format!("/read/{id}?view_full_work=true&amp;original=1")
+    } else {
+        format!("/read/{id}?chapter={}&amp;original=1", ctx.current)
+    };
+    format!(
+        "<div class=\"translation-banner\" role=\"note\">\
+         <p><strong>Machine translation · {target}</strong> by {engine}{cached}{count} · \
+         <a href=\"{toggle}\">Show original</a></p>\
+         <p class=\"meta\">This is an automatic translation, not the author's words. \
+         The original chapter is unchanged and always available.</p></div>",
+        engine = crate::render::escape(view.engine_label),
+    )
 }
 
 #[cfg(test)]
@@ -291,6 +370,8 @@ mod tests {
                 comment_page_path: None,
                 comment_scope_key: None,
                 viewer_account: None,
+                translation: None,
+                translated_indexes: &[],
             },
         );
         assert!(!html.contains("<iframe"), "chapters render inline: {html}");
@@ -364,6 +445,8 @@ mod tests {
                 comment_page_path: None,
                 comment_scope_key: None,
                 viewer_account: None,
+                translation: None,
+                translated_indexes: &[],
             },
         );
         assert!(
@@ -389,7 +472,7 @@ mod tests {
             notes_html: Some("<p>note</p>".into()),
             ao3_chapter_id: Some("78901".into()),
         };
-        let doc = chapter_document("Work <One>", &chapter, "default");
+        let doc = chapter_document("Work <One>", &chapter, "default", None);
         assert!(doc.contains("Work &lt;One&gt;"));
         assert!(!doc.contains("<h3 class=\"chapter-title\""));
         assert!(doc.contains("<p>body</p>"));
@@ -400,15 +483,15 @@ mod tests {
         for skin in [
             "auto", "reversi", "snow", "frost", "cloud", "sepia", "midnight",
         ] {
-            let themed = chapter_document("w", &chapter, skin);
+            let themed = chapter_document("w", &chapter, skin, None);
             assert!(
                 themed.contains(&format!("data-skin=\"{skin}\"")),
                 "skin {skin}: {themed}"
             );
         }
         assert_eq!(
-            chapter_document("w", &chapter, "neon"),
-            chapter_document("w", &chapter, "default"),
+            chapter_document("w", &chapter, "neon", None),
+            chapter_document("w", &chapter, "default", None),
             "unknown skins fall back to the light document"
         );
     }
@@ -433,6 +516,8 @@ mod tests {
             comment_page_path: None,
             comment_scope_key: None,
             viewer_account: None,
+            translation: None,
+            translated_indexes: &[],
         }
     }
 

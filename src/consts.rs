@@ -69,6 +69,33 @@ pub const FLARESOLVERR_CLEARANCE_TTL: Duration = Duration::from_secs(1_800);
 /// Solver events kept in SQLite before pruning.
 pub const SOLVER_EVENT_RETENTION: i64 = 200;
 
+/// On-demand translation: whole-request budget per provider call. Local models
+/// on CPU are slow, so this is generous; the job is cancellable between calls.
+pub const TRANSLATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// A translation response is prose, not a page; larger bodies are hostile.
+pub const TRANSLATION_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Refuse to translate a chapter larger than this (cost/runaway guard).
+pub const TRANSLATION_MAX_CHAPTER_CHARS: usize = 240_000;
+/// One block larger than this is rejected instead of silently truncated.
+pub const TRANSLATION_MAX_BLOCK_CHARS: usize = 20_000;
+/// Default text budget per provider request, per engine family.
+pub const TRANSLATION_CHUNK_DEFAULT_LOCAL: usize = 1_800;
+pub const TRANSLATION_CHUNK_DEFAULT_INFERENCE: usize = 4_000;
+/// Bounds accepted from the preferences form.
+pub const TRANSLATION_CHUNK_MIN: usize = 1_000;
+pub const TRANSLATION_CHUNK_MAX: usize = 12_000;
+/// Glossary text cap (one `term => translation` per line).
+pub const TRANSLATION_MAX_GLOSSARY_BYTES: usize = 8_000;
+/// `translation_runs` rows kept before pruning.
+pub const TRANSLATION_RUN_RETENTION: i64 = 200;
+/// Finished/running job statuses kept in memory for the progress page.
+pub const TRANSLATION_JOBS_KEPT: usize = 20;
+/// Small English sample used by "Save & test translation".
+pub const TRANSLATION_PROBE_TEXT: &str =
+    "The moon rose over the silent city, and the river carried its light to the sea.";
+/// Small Chinese sample used by "Save & test translation" when the target is English.
+pub const TRANSLATION_PROBE_TEXT_ZH: &str = "月光洒在寂静的城市上，河水载着微光流向大海。";
+
 /// Freshness window for cached live AO3 pages (search, tags, account lists,
 /// fandoms, home, public skins): 30 minutes.
 pub const PAGE_CACHE_TTL_SECS: i64 = 30 * 60;

@@ -448,7 +448,12 @@ fn solver_error_kind(error: &Error) -> &'static str {
         | Error::BlockedByEdge { .. }
         | Error::UpstreamChanged(_)
         | Error::SolverDisabled
-        | Error::SolverFailed(_) => "solver_error",
+        | Error::SolverFailed(_)
+        // Translation never reaches the solver; listed so enum drift is explicit.
+        | Error::TranslationDisabled
+        | Error::TranslationUnavailable(_)
+        | Error::TranslationFailed(_)
+        | Error::TranslationRefused(_) => "solver_error",
     }
 }
 

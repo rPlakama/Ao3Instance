@@ -14,6 +14,7 @@ mod settings;
 mod solver;
 #[cfg(test)]
 mod tests;
+mod translations;
 mod works;
 mod writes;
 
@@ -204,4 +205,7 @@ pub use lists::{
 };
 pub use page_cache::CachedPage;
 pub use solver::{SolverEventRow, StoredClearance};
+pub use translations::{
+    NewTranslationBlock, NewTranslationRun, StoredTranslationBlock, TranslationRunRow,
+};
 pub use works::sha256_hex;

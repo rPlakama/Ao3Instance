@@ -52,6 +52,7 @@ async fn every_rendered_local_link_resolves() {
         "/read/12345",
         "/read/12345?view_full_work=true",
         "/session",
+        "/session/translation",
         "/dashboard",
         "/subscriptions",
         "/bookmarks",

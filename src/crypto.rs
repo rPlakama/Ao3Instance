@@ -36,6 +36,8 @@ const LOAD_RETRY_DELAY: Duration = Duration::from_millis(25);
 pub const AAD_JAR: &[u8] = b"ao3/jar";
 pub const AAD_PASSWORD: &[u8] = b"ao3/password";
 pub const AAD_SOLVER: &[u8] = b"ao3/solver";
+/// Translation-provider API key (never the AO3 session).
+pub const AAD_TRANSLATION: &[u8] = b"translation/api-key";
 
 /// A 256-bit key for encrypting secrets before they are written to disk.
 ///
@@ -195,6 +197,14 @@ impl SecretString {
     /// Borrow the plaintext. The call site is where the leak risk lives.
     pub fn expose(&self) -> &str {
         &self.inner
+    }
+}
+
+// Preferences edits clone the in-memory configuration (which owns the provider
+// key) before validating and saving it. Each clone is zeroized on its own drop.
+impl Clone for SecretString {
+    fn clone(&self) -> Self {
+        Self::new(self.inner.clone())
     }
 }
 

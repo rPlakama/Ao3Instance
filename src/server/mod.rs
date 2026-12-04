@@ -15,6 +15,7 @@ mod reads;
 mod session;
 mod solver;
 mod themes;
+mod translation;
 mod writes;
 
 use std::sync::Arc;
@@ -40,6 +41,7 @@ use crate::error::{Error, Result};
 use crate::render;
 use crate::render::{NavSection, PageContext, SolverSummary};
 use crate::store::Store;
+use crate::translate::{TranslationConfig, TranslationJobs};
 
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {
@@ -91,6 +93,14 @@ pub struct AppState {
     /// composer (language ids and creator pseuds are only known from that page).
     pub compose_defaults:
         tokio::sync::RwLock<Option<(std::time::Instant, crate::ao3::compose::NewWorkDefaults)>>,
+    /// Translation preferences, decrypted once per process.
+    pub translation: tokio::sync::RwLock<Arc<TranslationConfig>>,
+    /// One on-demand translation job at a time (like the solver lock).
+    pub translation_jobs: tokio::sync::Mutex<TranslationJobs>,
+    /// Operator master switch (`AO3I_TRANSLATION`).
+    pub translation_allowed: bool,
+    /// Permit local engines on non-loopback hosts and plaintext HTTP remotes.
+    pub translation_allow_remote: bool,
 }
 
 pub struct SolvedSearch {
@@ -192,6 +202,9 @@ pub async fn router(config: &Config, store: Store) -> Result<Router> {
     }
 
     let initial_snapshot = SessionSnapshot::from_session(&session);
+    // Loaded before the store moves into the state; invalid saved values fall
+    // back to defaults instead of blocking startup.
+    let saved_translation = Arc::new(TranslationConfig::load(&store, &key).await);
     let state = Arc::new(AppState {
         store,
         session: Mutex::new(session),
@@ -206,6 +219,10 @@ pub async fn router(config: &Config, store: Store) -> Result<Router> {
         skin_css: tokio::sync::RwLock::new(saved_skin_css),
         solved_search: tokio::sync::Mutex::new(None),
         compose_defaults: tokio::sync::RwLock::new(None),
+        translation: tokio::sync::RwLock::new(saved_translation),
+        translation_jobs: tokio::sync::Mutex::new(TranslationJobs::default()),
+        translation_allowed: config.translation_enabled,
+        translation_allow_remote: config.translation_allow_remote,
     });
     if restored_imported {
         let bg_state = Arc::clone(&state);
@@ -320,6 +337,14 @@ pub async fn router(config: &Config, store: Store) -> Result<Router> {
         .route("/themes", get(themes::themes))
         .route("/themes/apply", post(themes::apply))
         .route("/themes/clear", post(themes::clear))
+        .route(
+            "/session/translation",
+            get(translation::prefs).post(translation::save),
+        )
+        .route("/session/translation/clear", post(translation::clear))
+        .route("/read/{id}/translate", post(translation::start))
+        .route("/translate/{job}", get(translation::job))
+        .route("/translate/{job}/cancel", post(translation::cancel))
         .route("/solve", post(solver::solve))
         .route("/diagnostics", get(solver::diagnostics))
         .route("/diagnostics/clear", post(solver::clear_logs))

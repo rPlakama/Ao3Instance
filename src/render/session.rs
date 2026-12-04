@@ -7,6 +7,43 @@ use super::chrome::{PageContext, layout_with_class};
 use super::components::{flash_error, flash_notice};
 use super::escape;
 
+/// Which preferences sub-page is active in the tab strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferencesTab {
+    Session,
+    Appearance,
+    Translation,
+}
+
+/// Tab strip shared by `/session` and `/session/translation`.
+///
+/// The appearance form lives on `/session#appearance`, so its tab is an anchor
+/// rather than a separate page; the translation tab is a real page with its own
+/// settings.
+pub fn preferences_tabs(active: PreferencesTab) -> String {
+    let entry = |tab: PreferencesTab, label: &str, href: &str| {
+        if tab == active {
+            format!("<li class=\"active\"><span class=\"current\">{label}</span></li>")
+        } else {
+            format!("<li><a href=\"{href}\">{label}</a></li>")
+        }
+    };
+    format!(
+        "<ul class=\"navigation actions preferences-tabs\" role=\"navigation\">{}{}{}</ul>",
+        entry(PreferencesTab::Session, "Session", "/session"),
+        entry(
+            PreferencesTab::Appearance,
+            "Appearance",
+            "/session#appearance"
+        ),
+        entry(
+            PreferencesTab::Translation,
+            "Translation",
+            "/session/translation"
+        ),
+    )
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "server-rendered form with independent state fields"
@@ -21,6 +58,7 @@ pub fn session_page(
     error: Option<&str>,
 ) -> String {
     let mut body = String::new();
+    body.push_str(&preferences_tabs(PreferencesTab::Session));
     body.push_str(&format!(
         "<h2 class=\"heading\">AO3 session</h2>\
          <p class=\"note\">State: <span class=\"state {class}\">{state}</span> \

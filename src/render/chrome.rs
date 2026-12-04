@@ -76,6 +76,8 @@ pub struct PageContext {
     pub skin: String,
     /// Optional CSS imported from a public AO3 site skin.
     pub skin_css: Option<String>,
+    /// Auto-refresh interval for progress pages (translation jobs).
+    pub refresh_secs: Option<u32>,
 }
 
 impl PageContext {
@@ -93,6 +95,7 @@ impl PageContext {
             },
             skin: "default".to_string(),
             skin_css: None,
+            refresh_secs: None,
         }
     }
 
@@ -124,6 +127,12 @@ impl PageContext {
 
     pub fn with_skin_css(mut self, css: Option<String>) -> Self {
         self.skin_css = css;
+        self
+    }
+
+    /// Refreshes the page every `secs` seconds while a translation job runs.
+    pub fn with_refresh(mut self, secs: u32) -> Self {
+        self.refresh_secs = Some(secs.clamp(1, 300));
         self
     }
 }
@@ -522,10 +531,13 @@ pub(super) fn layout_with_class(ctx: &PageContext, main_class: &str, body: &str)
     } else {
         main_class.to_string()
     };
+    let refresh = ctx.refresh_secs.map_or_else(String::new, |secs| {
+        format!("<meta http-equiv=\"refresh\" content=\"{secs}\">")
+    });
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\" data-skin=\"{skin}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{title}</title>\
+         <title>{title}</title>{refresh}\
          <link rel=\"stylesheet\" href=\"/assets/ao3.css?v={css_v:016x}\">{public_css}</head>\
          <body class=\"{body_class}\"><div id=\"outer\" class=\"wrapper\">\
          <ul id=\"skiplinks\"><li><a href=\"#main\">Main Content</a></li></ul>\

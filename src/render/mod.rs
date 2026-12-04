@@ -59,6 +59,7 @@ mod search;
 mod session;
 mod tag_search;
 mod themes;
+mod translation;
 mod work;
 
 pub use about::about_page;
@@ -70,7 +71,7 @@ pub use chrome::{NavSection, PageContext, SolverSummary};
 pub use comment_write::comment_editor_page;
 pub use compose::{compose_page, confirm_work_page};
 pub use dashboard::{DashboardLive, dashboard_page};
-pub use diagnostics::{DiagnosticsView, diagnostics_page};
+pub use diagnostics::{DiagnosticsView, TranslationDiagnostics, diagnostics_page};
 pub use edit_work::{confirm_edit_page, edit_work_page};
 pub use fandoms::{fandoms_page, live_media_page, live_medium_fandoms_page};
 pub use history::history_page;
@@ -87,10 +88,11 @@ pub use search::{
     filter_from as search_filter_from, live_search_form_page, live_search_results_page,
     search_form_page, search_results_page,
 };
-pub use session::{logout_confirm_page, session_page};
+pub use session::{PreferencesTab, logout_confirm_page, preferences_tabs, session_page};
 pub use tag_search::{live_tag_search_page, tag_search_page};
 pub use themes::themes_page;
-pub use work::{ReadContext, WriteGate, chapter_document, read_page};
+pub use translation::{TranslationPrefsView, translation_job_page, translation_prefs_page};
+pub use work::{ReadContext, TranslationView, WriteGate, chapter_document, read_page};
 
 /// Overall percentage from a within-chapter position.
 pub(crate) fn overall_percent(chapter: i64, pct: i64, chapter_count: i64) -> i64 {

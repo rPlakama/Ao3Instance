@@ -56,6 +56,14 @@ pub enum Error {
     SolverFailed(String),
     /// The solver's HTML exceeded the same body cap as direct responses.
     SolverBodyCap,
+    /// Translation is switched off by the operator or by preferences.
+    TranslationDisabled,
+    /// The translation provider is unreachable or not configured for this engine.
+    TranslationUnavailable(String),
+    /// The translation provider answered with an error or unusable output.
+    TranslationFailed(String),
+    /// The provider refused the content (safety filter).
+    TranslationRefused(String),
 }
 
 impl fmt::Display for Error {
@@ -106,6 +114,16 @@ impl fmt::Display for Error {
             }
             Self::SolverFailed(msg) => write!(f, "local FlareSolverr failed: {msg}"),
             Self::SolverBodyCap => write!(f, "local FlareSolverr returned an oversized response"),
+            Self::TranslationDisabled => {
+                write!(f, "translation is disabled")
+            }
+            Self::TranslationUnavailable(msg) => {
+                write!(f, "translation provider unavailable: {msg}")
+            }
+            Self::TranslationFailed(msg) => write!(f, "translation failed: {msg}"),
+            Self::TranslationRefused(msg) => {
+                write!(f, "translation provider refused the content: {msg}")
+            }
         }
     }
 }
