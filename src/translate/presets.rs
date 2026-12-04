@@ -82,6 +82,12 @@ impl TranslationPreset {
     pub fn is_remote_by_default(&self) -> bool {
         !self.endpoint.is_empty() && !crate::config::is_loopback_host(authority_host(self.endpoint))
     }
+
+    /// True when the operator configures or customizes the endpoint URL
+    /// (custom OpenAI-compatible and all local providers).
+    pub fn shows_endpoint(&self) -> bool {
+        self.family == EngineFamily::Local || self.id == "custom-openai"
+    }
 }
 
 /// All presets, in menu order: inference first, then local.
@@ -257,5 +263,15 @@ mod tests {
         assert_eq!(default_preset().id, DEFAULT_PRESET);
         assert_eq!(default_preset().family, EngineFamily::Local);
         assert!(!default_preset().key_required);
+    }
+
+    #[test]
+    fn endpoint_visibility_matches_provider_type() {
+        for id in ["custom-openai", "ollama", "llamacpp", "libretranslate"] {
+            assert!(by_id(id).shows_endpoint(), "{id}");
+        }
+        for id in ["nano-gpt", "opencode", "gemini", "claude", "openrouter"] {
+            assert!(!by_id(id).shows_endpoint(), "{id}");
+        }
     }
 }

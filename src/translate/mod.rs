@@ -25,7 +25,7 @@ use std::time::Instant;
 use crate::error::{Error, Result};
 use crate::store::{NewTranslationBlock, Store, StoredTranslationBlock};
 pub use config::TranslationConfig;
-pub use engine::{BatchRequest, Engine};
+pub use engine::{BatchRequest, Engine, ModelDiscovery, discover_models};
 pub use jobs::{JobState, JobStatus, TranslationJob, TranslationJobs};
 pub use languages::Language;
 pub use presets::{EngineFamily, Protocol, TranslationPreset};

@@ -9,10 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use axum::{
+    Json,
     extract::{Form, Path, Query, State},
+    http::{HeaderMap, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
+use serde_json::json;
 
 use super::AppState;
 use super::error::{AppError, Handled};
@@ -47,6 +50,7 @@ pub(super) async fn prefs(
         config: config.as_ref(),
         languages: languages::LANGUAGES,
         presets: presets::PRESETS,
+        discovered_models: &[],
         blocks_cached,
         runs: &runs,
         notice: query.ok.as_deref(),
@@ -110,27 +114,16 @@ pub(super) async fn save(
         };
     next.model = form.model.as_deref().unwrap_or("").trim().to_string();
 
-    let new_key = form
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty());
     let provider_changed =
         preset.id != old.preset.id || next.endpoint_host() != old.endpoint_host();
-    if form.clear_key.is_some() {
-        next.api_key = None;
-    } else if let Some(key) = new_key {
-        if key.chars().count() > 512 || key.chars().any(char::is_control) {
-            return Ok(redirect_prefs(
-                "error",
-                "The API key contains invalid characters or is too long.",
-            ));
-        }
-        next.api_key = Some(SecretString::new(key.to_string()));
-    } else if provider_changed {
-        // Never forward one provider's key to another preset or host: a blank
-        // field after switching means "no key yet", not "reuse the old secret".
-        next.api_key = None;
+    match resolve_api_key(
+        form.api_key.as_deref(),
+        form.clear_key.is_some(),
+        provider_changed,
+        old.api_key.as_ref(),
+    ) {
+        Ok(key) => next.api_key = key,
+        Err(message) => return Ok(redirect_prefs("error", message)),
     }
 
     let fallback_chunk = preset.family.default_chunk_chars();
@@ -203,6 +196,175 @@ pub(super) async fn clear(State(state): State<Arc<AppState>>) -> Handled<Redirec
         "ok",
         &format!("Cleared {removed} cached translation block(s)."),
     ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ModelsForm {
+    preset: String,
+    enabled: Option<String>,
+    target: Option<String>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    clear_key: Option<String>,
+    chunk_chars: Option<String>,
+    notes: Option<String>,
+    auto_show: Option<String>,
+    glossary: Option<String>,
+    consent: Option<String>,
+}
+
+pub(super) async fn models(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<ModelsForm>,
+) -> Handled<Response> {
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("application/json"));
+
+    if !state.translation_allowed {
+        let message = "Translation is disabled by the operator (AO3I_TRANSLATION=off).";
+        if wants_json {
+            return Ok(Json(json!({"ok": false, "error": message})).into_response());
+        }
+        return Ok(redirect_prefs("error", message).into_response());
+    }
+
+    let Some(preset) = presets::lookup(&form.preset) else {
+        let message = "Unknown translation provider.";
+        if wants_json {
+            return Ok(Json(json!({"ok": false, "error": message})).into_response());
+        }
+        return Ok(redirect_prefs("error", message).into_response());
+    };
+
+    let old = state.translation.read().await.clone();
+    let endpoint_input = form.endpoint.as_deref().unwrap_or("").trim();
+    let endpoint_override =
+        if endpoint_input.is_empty() || endpoint_input.trim_end_matches('/') == preset.endpoint {
+            String::new()
+        } else {
+            endpoint_input.to_string()
+        };
+    let effective_endpoint = if endpoint_override.is_empty() {
+        preset.endpoint
+    } else {
+        endpoint_override.as_str()
+    };
+    let provider_changed = preset.id != old.preset.id
+        || translate::config::host_of(effective_endpoint) != old.endpoint_host();
+    let api_key = match resolve_api_key(
+        form.api_key.as_deref(),
+        form.clear_key.is_some(),
+        provider_changed,
+        old.api_key.as_ref(),
+    ) {
+        Ok(key) => key,
+        Err(message) => {
+            if wants_json {
+                return Ok(Json(json!({"ok": false, "error": message})).into_response());
+            }
+            return Ok(redirect_prefs("error", message).into_response());
+        }
+    };
+
+    let result = translate::discover_models(
+        preset,
+        effective_endpoint,
+        api_key.as_ref(),
+        state.translation_allow_remote,
+    )
+    .await;
+
+    if wants_json {
+        return Ok(match result {
+            Ok(discovery) => Json(json!({
+                "ok": true,
+                "models": discovery.models,
+                "message": discovery.message,
+            }))
+            .into_response(),
+            Err(error) => Json(json!({
+                "ok": false,
+                "error": crate::translate::engine::redact(&error.to_string(), api_key.as_ref()),
+            }))
+            .into_response(),
+        });
+    }
+
+    // No-JS fallback: keep the submitted draft in the form without persisting it yet.
+    let mut draft = (*old).clone();
+    draft.enabled = form.enabled.is_some();
+    if let Some(code) = form.target.as_deref().and_then(languages::by_code) {
+        draft.target = code;
+    }
+    draft.preset = preset;
+    draft.endpoint_override = endpoint_override;
+    draft.model = form.model.as_deref().unwrap_or("").trim().to_string();
+    draft.api_key = api_key;
+    if let Some(chunk) = form
+        .chunk_chars
+        .as_deref()
+        .map(str::trim)
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        draft.chunk_chars = chunk;
+    } else {
+        draft.chunk_chars = preset.family.default_chunk_chars();
+    }
+    draft.translate_notes = form.notes.is_some();
+    draft.auto_show = form.auto_show.is_some();
+    if let Some(glossary) = form.glossary.as_deref() {
+        draft.glossary = parse_glossary(glossary);
+    }
+    if form.consent.is_some() {
+        draft.record_consent();
+    }
+
+    let (discovered_models, notice, error) = match result {
+        Ok(discovery) => (discovery.models, Some(discovery.message), None),
+        Err(err) => (Vec::new(), None, Some(redact_message(&draft, &err))),
+    };
+    let page = super::page_context(&state, "Translation — AO3Instance", NavSection::Session).await;
+    let runs = state.store.recent_translation_runs(5).await?;
+    let blocks_cached = state.store.count_translation_blocks().await?;
+    let view = render::TranslationPrefsView {
+        allowed: state.translation_allowed,
+        config: &draft,
+        languages: languages::LANGUAGES,
+        presets: presets::PRESETS,
+        discovered_models: &discovered_models,
+        blocks_cached,
+        runs: &runs,
+        notice: notice.as_deref(),
+        error: error.as_deref(),
+    };
+    Ok(Html(render::translation_prefs_page(&page, &view)).into_response())
+}
+
+fn resolve_api_key(
+    raw: Option<&str>,
+    clear_key: bool,
+    provider_changed: bool,
+    old_key: Option<&SecretString>,
+) -> std::result::Result<Option<SecretString>, &'static str> {
+    if clear_key {
+        return Ok(None);
+    }
+    if let Some(key) = raw.map(str::trim).filter(|key| !key.is_empty()) {
+        if key.chars().count() > 512 || key.chars().any(char::is_control) {
+            return Err("The API key contains invalid characters or is too long.");
+        }
+        return Ok(Some(SecretString::new(key.to_string())));
+    }
+    if provider_changed {
+        // Never forward one provider's key to another preset or host: a blank
+        // field after switching means "no key yet", not "reuse the old secret".
+        return Ok(None);
+    }
+    Ok(old_key.cloned())
 }
 
 #[derive(Deserialize)]

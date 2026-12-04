@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use crate::crypto::SecretString;
 use crate::error::{Error, Result};
 
-use super::{BatchRequest, endpoint_path, max_output_tokens, provider_error_message, read_capped};
+use super::{
+    BatchRequest, ModelDiscovery, endpoint_path, get_json, max_output_tokens,
+    provider_error_message, read_capped, sort_dedup_models,
+};
 use crate::translate::prompt;
 
 pub struct OpenAiEngine {
@@ -71,6 +74,82 @@ impl OpenAiEngine {
             )
         })
     }
+}
+
+/// Queries `{endpoint}/models` for an OpenAI-compatible or Anthropic provider.
+pub(super) async fn list_models(
+    http: &reqwest::Client,
+    endpoint: &str,
+    key: Option<&SecretString>,
+    anthropic: bool,
+) -> Result<ModelDiscovery> {
+    let base = endpoint
+        .trim_end_matches('/')
+        .strip_suffix("/chat/completions")
+        .unwrap_or_else(|| endpoint.trim_end_matches('/'));
+    let mut builder = http
+        .get(endpoint_path(base, "models"))
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(key) = key {
+        builder = builder.bearer_auth(key.expose());
+        if anthropic {
+            builder = builder
+                .header("x-api-key", key.expose())
+                .header("anthropic-version", "2023-06-01");
+        }
+    }
+    let value = get_json(builder, key, "provider").await?;
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("provider error");
+        return Err(Error::TranslationFailed(provider_error_message(
+            message, 200, key,
+        )));
+    }
+    let models = parse_model_ids(&value);
+    let message = if models.is_empty() {
+        "Connected — no models returned by endpoint.".to_string()
+    } else {
+        format!("Connected — {} model(s) available.", models.len())
+    };
+    Ok(ModelDiscovery { models, message })
+}
+
+fn parse_model_ids(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(items) = value.get("data").and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+            {
+                out.push(id.to_string());
+            }
+        }
+    } else if let Some(items) = value.get("models").and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            {
+                out.push(id.to_string());
+            }
+        }
+    } else if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(id) = item
+                .as_str()
+                .or_else(|| item.get("id").and_then(Value::as_str))
+            {
+                out.push(id.to_string());
+            }
+        }
+    }
+    sort_dedup_models(out)
 }
 
 /// Extracts the assistant text from a chat-completions response.
@@ -164,5 +243,34 @@ mod tests {
         assert!(extract_content(&json!({}), None).is_err());
         let value = json!({"choices":[{"message":{"content":"   "}}]});
         assert!(extract_content(&value, None).is_err());
+    }
+
+    #[test]
+    fn model_list_parses_openai_and_ollama_shapes_sorted_and_deduped() {
+        let openai = json!({
+            "data": [
+                {"id": "translategemma:4b"},
+                {"id": "maternion/hy-mt2:7b"},
+                {"id": "translategemma:4b"},
+                {"id": "  "}
+            ]
+        });
+        assert_eq!(
+            parse_model_ids(&openai),
+            vec![
+                "maternion/hy-mt2:7b".to_string(),
+                "translategemma:4b".to_string()
+            ]
+        );
+        let ollama = json!({
+            "models": [
+                {"name": "qwen3:14b"},
+                {"name": "hy-mt2:1.8b"}
+            ]
+        });
+        assert_eq!(
+            parse_model_ids(&ollama),
+            vec!["hy-mt2:1.8b".to_string(), "qwen3:14b".to_string()]
+        );
     }
 }

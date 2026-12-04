@@ -10,7 +10,10 @@ use crate::ao3::parse::{SpaceMode, percent_encode};
 use crate::crypto::SecretString;
 use crate::error::{Error, Result};
 
-use super::{BatchRequest, max_output_tokens, provider_error_message, read_capped, redact};
+use super::{
+    BatchRequest, ModelDiscovery, endpoint_path, get_json, max_output_tokens,
+    provider_error_message, read_capped, redact, sort_dedup_models,
+};
 use crate::translate::prompt;
 
 pub struct GoogleEngine {
@@ -77,6 +80,67 @@ impl GoogleEngine {
         let model = percent_encode(self.model.trim(), SpaceMode::Percent20);
         format!("{base}/models/{model}:generateContent")
     }
+}
+
+/// Queries `{endpoint}/models` on the Gemini API and returns `generateContent` models.
+pub(super) async fn list_models(
+    http: &reqwest::Client,
+    endpoint: &str,
+    key: Option<&SecretString>,
+) -> Result<ModelDiscovery> {
+    let trimmed = endpoint.trim_end_matches('/');
+    let base = trimmed
+        .split_once("/models/")
+        .map_or(trimmed, |(prefix, _)| prefix);
+    let mut builder = http
+        .get(endpoint_path(base, "models"))
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(key) = key {
+        builder = builder.header("x-goog-api-key", key.expose());
+    }
+    let value = get_json(builder, key, "Google Gemini").await?;
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("provider error");
+        return Err(Error::TranslationFailed(format!(
+            "provider error: {}",
+            redact(message, key)
+        )));
+    }
+    let models = parse_gemini_models(&value);
+    let message = if models.is_empty() {
+        "Connected — no compatible models returned.".to_string()
+    } else {
+        format!("Connected — {} model(s) available.", models.len())
+    };
+    Ok(ModelDiscovery { models, message })
+}
+
+fn parse_gemini_models(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(items) = value.get("models").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let supports_generate = item
+            .get("supportedGenerationMethods")
+            .and_then(Value::as_array)
+            .is_none_or(|methods| {
+                methods
+                    .iter()
+                    .any(|method| method.as_str() == Some("generateContent"))
+            });
+        if !supports_generate {
+            continue;
+        }
+        if let Some(name) = item.get("name").and_then(Value::as_str) {
+            let clean = name.strip_prefix("models/").unwrap_or(name);
+            out.push(clean.to_string());
+        }
+    }
+    sort_dedup_models(out)
 }
 
 /// Extracts the first candidate's text, or a typed refusal.
@@ -184,6 +248,29 @@ mod tests {
         assert_eq!(
             full.generate_url(),
             "https://example.test/models/x:generateContent"
+        );
+    }
+
+    #[test]
+    fn gemini_models_strip_prefix_and_filter_generate_content() {
+        let payload = json!({
+            "models": [
+                {
+                    "name": "models/gemini-3-flash",
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-pro"
+                }
+            ]
+        });
+        assert_eq!(
+            parse_gemini_models(&payload),
+            vec!["gemini-2.5-pro".to_string(), "gemini-3-flash".to_string()]
         );
     }
 }

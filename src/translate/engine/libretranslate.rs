@@ -11,7 +11,9 @@ use crate::ao3::parse::{SpaceMode, percent_encode};
 use crate::crypto::SecretString;
 use crate::error::{Error, Result};
 
-use super::{BatchRequest, endpoint_path, provider_error_message, read_capped};
+use super::{
+    BatchRequest, ModelDiscovery, endpoint_path, get_json, provider_error_message, read_capped,
+};
 
 pub struct LibreTranslateEngine {
     pub(super) http: reqwest::Client,
@@ -106,6 +108,31 @@ impl LibreTranslateEngine {
         }
         Ok(blocks)
     }
+}
+
+/// Checks connectivity against `{endpoint}/languages` on LibreTranslate.
+pub(super) async fn list_languages(
+    http: &reqwest::Client,
+    endpoint: &str,
+    key: Option<&SecretString>,
+) -> Result<ModelDiscovery> {
+    let base = endpoint
+        .trim_end_matches('/')
+        .strip_suffix("/translate")
+        .unwrap_or_else(|| endpoint.trim_end_matches('/'));
+    let builder = http
+        .get(endpoint_path(base, "languages"))
+        .header(reqwest::header::ACCEPT, "application/json");
+    let value = get_json(builder, key, "LibreTranslate").await?;
+    let count = value.as_array().map(|items| items.len()).ok_or_else(|| {
+        Error::TranslationFailed("LibreTranslate returned an invalid language list".into())
+    })?;
+    Ok(ModelDiscovery {
+        models: Vec::new(),
+        message: format!(
+            "Connected — LibreTranslate has {count} language(s) installed (no model selection needed)."
+        ),
+    })
 }
 
 /// Maps AO3's declared language name to a LibreTranslate source code.

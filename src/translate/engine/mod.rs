@@ -19,13 +19,20 @@ use crate::consts;
 use crate::crypto::SecretString;
 use crate::error::{Error, Result};
 
-use super::config::TranslationConfig;
+use super::config::{TranslationConfig, parse_endpoint};
 use super::languages::Language;
-use super::presets::Protocol;
+use super::presets::{EngineFamily, Protocol, TranslationPreset};
 
 pub use google::GoogleEngine;
 pub use libretranslate::LibreTranslateEngine;
 pub use openai::OpenAiEngine;
+
+/// Models (or capabilities) discovered by querying a provider endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDiscovery {
+    pub models: Vec<String>,
+    pub message: String,
+}
 
 /// One translation request: a batch of sanitized HTML blocks.
 pub struct BatchRequest<'a> {
@@ -130,10 +137,17 @@ impl Engine {
 }
 
 fn build_client(endpoint: &str) -> Result<reqwest::Client> {
+    build_client_with_timeout(endpoint, consts::TRANSLATION_REQUEST_TIMEOUT)
+}
+
+fn build_client_with_timeout(
+    endpoint: &str,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(consts::USER_AGENT)
         .connect_timeout(consts::CONNECT_TIMEOUT)
-        .timeout(consts::TRANSLATION_REQUEST_TIMEOUT)
+        .timeout(timeout)
         // Redirects are never data for an API: a 302 to a login page means the
         // endpoint is wrong, not that we should forward the API key elsewhere.
         .redirect(reqwest::redirect::Policy::none());
@@ -145,6 +159,67 @@ fn build_client(endpoint: &str) -> Result<reqwest::Client> {
     builder
         .build()
         .map_err(|e| Error::TranslationUnavailable(format!("build translation client: {e}")))
+}
+
+/// Queries a provider endpoint for available models (or installed languages for LibreTranslate).
+pub async fn discover_models(
+    preset: &'static TranslationPreset,
+    endpoint: &str,
+    key: Option<&SecretString>,
+    allow_remote: bool,
+) -> Result<ModelDiscovery> {
+    let normalized = parse_endpoint(endpoint, allow_remote, preset.family == EngineFamily::Local)?;
+    if preset.key_required && key.is_none() {
+        return Err(Error::Config(format!(
+            "an API key is required for {}",
+            preset.label
+        )));
+    }
+    let http = build_client_with_timeout(&normalized, consts::REQUEST_TIMEOUT)?;
+    match preset.protocol {
+        Protocol::OpenAiChat => {
+            openai::list_models(&http, &normalized, key, preset.id == "claude").await
+        }
+        Protocol::GoogleGenerate => google::list_models(&http, &normalized, key).await,
+        Protocol::LibreTranslate => libretranslate::list_languages(&http, &normalized, key).await,
+    }
+}
+
+/// Sends a model-discovery `GET`, checks status with key redaction, and parses JSON.
+pub(super) async fn get_json(
+    builder: reqwest::RequestBuilder,
+    key: Option<&SecretString>,
+    provider_label: &str,
+) -> Result<serde_json::Value> {
+    let response = builder.send().await.map_err(|e| {
+        Error::TranslationUnavailable(format!("{provider_label} connection failed: {e}"))
+    })?;
+    let status = response.status().as_u16();
+    let text = read_capped(response).await?;
+    if !(200..300).contains(&status) {
+        return Err(Error::TranslationFailed(provider_error_message(
+            &text, status, key,
+        )));
+    }
+    serde_json::from_str(&text)
+        .map_err(|_| Error::TranslationFailed(format!("{provider_label} returned invalid JSON")))
+}
+
+/// Trims, deduplicates, sorts case-insensitively, and caps model names.
+pub(super) fn sort_dedup_models(models: Vec<String>) -> Vec<String> {
+    let mut cleaned: Vec<String> = models
+        .into_iter()
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())
+        .collect();
+    cleaned.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    cleaned.dedup();
+    cleaned.truncate(500);
+    cleaned
 }
 
 /// Joins a base endpoint with a protocol path, tolerating users who pasted the

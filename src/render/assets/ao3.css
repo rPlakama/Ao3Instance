@@ -2925,14 +2925,33 @@ ul.navigation.actions.preferences-tabs li.active > span.current {
     color: var(--ao3-accent-hover-text);
 }
 
-details.preset-hints {
-    margin-top: 0.4em;
-    font-size: 0.9em;
+form[data-translation-form] [hidden] {
+    display: none;
 }
 
-details.preset-hints ul {
-    margin: 0.3em 0 0.6em 1.2em;
-    padding: 0;
+.translation-connect-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6em;
+}
+
+.translation-connect-status {
+    margin: 0;
+}
+
+.translation-connect-status.is-error {
+    color: var(--ao3-accent);
+    font-weight: 700;
+}
+
+.translation-connect-status.is-ok {
+    color: var(--ao3-text);
+    font-weight: 700;
+}
+
+.translation-model-select {
+    margin-bottom: 0.35em;
 }
 
 p.translation-progress {

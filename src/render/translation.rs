@@ -8,10 +8,10 @@ use crate::consts;
 use crate::store::TranslationRunRow;
 use crate::time::format_utc;
 use crate::translate::TranslationConfig;
-use crate::translate::config::format_glossary;
+use crate::translate::config::{format_glossary, host_of};
 use crate::translate::jobs::{JobState, JobStatus};
 use crate::translate::languages::{self, Language};
-use crate::translate::presets::{EngineFamily, TranslationPreset};
+use crate::translate::presets::{EngineFamily, Protocol, TranslationPreset};
 
 use super::chrome::{PageContext, layout_with_class};
 use super::components::{flash_error, flash_notice};
@@ -25,6 +25,8 @@ pub struct TranslationPrefsView<'a> {
     pub config: &'a TranslationConfig,
     pub languages: &'static [Language],
     pub presets: &'static [TranslationPreset],
+    /// Models returned by an explicit Connect (`POST /session/translation/models`).
+    pub discovered_models: &'a [String],
     pub blocks_cached: i64,
     pub runs: &'a [TranslationRunRow],
     pub notice: Option<&'a str>,
@@ -79,7 +81,7 @@ fn status_box(view: &TranslationPrefsView<'_>) -> String {
         "<div class=\"listbox group translation-status\"><h3 class=\"heading\">Status</h3>\
          <div class=\"index group\">\
          <p class=\"meta\">Feature: <strong>{feature}</strong> · target <strong>{target}</strong> · \
-         engine <strong>{engine}</strong></p>\
+         provider <strong>{engine}</strong></p>\
          <p class=\"meta\">Endpoint <code>{endpoint}</code> · model <code>{model}</code> · \
          API key {configured} · cached blocks {blocks}</p>\
          <p class=\"note\">The source language is the one AO3 declares for each work \
@@ -123,89 +125,178 @@ fn settings_form(view: &TranslationPrefsView<'_>) -> String {
     for family in [EngineFamily::Inference, EngineFamily::Local] {
         presets_html.push_str(&format!("<optgroup label=\"{}\">", escape(family.label())));
         for preset in view.presets.iter().filter(|preset| preset.family == family) {
+            let protocol = match preset.protocol {
+                Protocol::OpenAiChat => "openai",
+                Protocol::GoogleGenerate => "google",
+                Protocol::LibreTranslate => "libretranslate",
+            };
+            let preset_host = if preset.endpoint.is_empty() {
+                String::new()
+            } else {
+                host_of(preset.endpoint)
+            };
             presets_html.push_str(&format!(
-                "<option value=\"{}\"{}>{}</option>",
+                "<option value=\"{}\"{} data-shows-endpoint=\"{}\" data-endpoint=\"{}\" \
+                 data-model-hint=\"{}\" data-protocol=\"{}\" data-remote=\"{}\" \
+                 data-host=\"{}\" data-key-required=\"{}\">{}</option>",
                 escape(preset.id),
                 selected(preset.id == config.preset.id),
+                if preset.shows_endpoint() { "1" } else { "0" },
+                escape(preset.endpoint),
+                escape(preset.model_hint),
+                protocol,
+                if preset.is_remote_by_default() {
+                    "1"
+                } else {
+                    "0"
+                },
+                escape(&preset_host),
+                if preset.key_required { "1" } else { "0" },
                 escape(preset.label),
             ));
         }
         presets_html.push_str("</optgroup>");
     }
 
-    let mut hints = String::new();
-    for preset in view.presets {
-        hints.push_str(&format!(
-            "<li><code>{}</code> — {}</li>",
-            escape(preset.id),
-            escape(preset.model_hint),
+    let show_endpoint =
+        config.preset.shows_endpoint() || !config.endpoint_override.trim().is_empty();
+    let endpoint_hidden = if show_endpoint { "" } else { " hidden" };
+
+    let current_model = config.model.trim();
+    let has_discovered = !view.discovered_models.is_empty();
+    let model_in_list = current_model.is_empty()
+        || view
+            .discovered_models
+            .iter()
+            .any(|model| model == current_model);
+    let use_select_as_primary = has_discovered && model_in_list;
+    let select_hidden = if has_discovered { "" } else { " hidden" };
+    let input_hidden = if use_select_as_primary { " hidden" } else { "" };
+    let select_name_attr = if use_select_as_primary {
+        " name=\"model\""
+    } else {
+        ""
+    };
+    let input_name_attr = if use_select_as_primary {
+        ""
+    } else {
+        " name=\"model\""
+    };
+
+    let mut model_options = String::new();
+    if has_discovered {
+        let selected_model = if current_model.is_empty() {
+            view.discovered_models
+                .first()
+                .map(String::as_str)
+                .unwrap_or("")
+        } else {
+            current_model
+        };
+        for model in view.discovered_models {
+            model_options.push_str(&format!(
+                "<option value=\"{}\"{}>{}</option>",
+                escape(model),
+                selected(model == selected_model),
+                escape(model),
+            ));
+        }
+        model_options.push_str(&format!(
+            "<option value=\"__custom__\"{}>Enter custom model id\u{2026}</option>",
+            selected(!model_in_list),
         ));
     }
-
-    let consent = if config.needs_consent() {
-        format!(
-            "<dt>Data consent</dt>\
-             <dd><label class=\"check\"><input type=\"checkbox\" name=\"consent\" value=\"1\"{}> \
-             I understand chapter text is sent to <code>{}</code> and may be retained by that \
-             provider.</label></dd>",
-            checked(config.consent_is_valid()),
-            escape(&config.endpoint_host()),
-        )
-    } else if config.preset.family == EngineFamily::Local {
-        "<dt>Data consent</dt><dd><p class=\"note\">Local engine: the chapter text stays on \
-         this machine.</p></dd>"
-            .to_string()
+    let model_input_value = if use_select_as_primary && current_model.is_empty() {
+        view.discovered_models
+            .first()
+            .map(String::as_str)
+            .unwrap_or("")
     } else {
-        "<dt>Data consent</dt><dd><p class=\"note\">Loopback inference endpoint: nothing leaves \
-         this machine.</p></dd>"
-            .to_string()
+        current_model
     };
+    let model_note = if config.preset.protocol == Protocol::LibreTranslate {
+        "Ignored by LibreTranslate; it uses its installed language packs."
+    } else {
+        "Click Connect to load available models from the provider, or type a model id."
+    };
+
+    let needs_remote_consent = config.needs_consent();
+    let consent_host = if config.endpoint_host().is_empty() {
+        "the configured provider".to_string()
+    } else {
+        config.endpoint_host()
+    };
+    let local_consent_text = if config.preset.family == EngineFamily::Local {
+        "Local provider: chapter text stays on this machine."
+    } else {
+        "Loopback inference endpoint: nothing leaves this machine."
+    };
+    let consent = format!(
+        "<dt>Data consent</dt><dd>\
+         <div data-consent-remote{remote_hidden}>\
+         <label class=\"check\"><input type=\"checkbox\" name=\"consent\" value=\"1\"{checked}> \
+         I understand chapter text is sent to <code data-consent-host>{host}</code> and may be \
+         retained by that provider.</label></div>\
+         <p class=\"note\" data-consent-local{local_hidden}>{local_text}</p>\
+         </dd>",
+        remote_hidden = if needs_remote_consent { "" } else { " hidden" },
+        checked = checked(config.consent_is_valid()),
+        host = escape(&consent_host),
+        local_hidden = if needs_remote_consent { " hidden" } else { "" },
+        local_text = local_consent_text,
+    );
 
     let key_note = match config.api_key {
         Some(_) => "A key is stored encrypted; leave the field blank to keep it.",
-        None => "No key stored. Local engines usually need none.",
+        None => "No key stored. Local providers usually need none.",
     };
 
     format!(
-        "<form class=\"verbose preferences\" method=\"post\" action=\"/session/translation\">\
+        "<form class=\"verbose preferences\" method=\"post\" action=\"/session/translation\" \
+         data-translation-form=\"1\">\
          <fieldset><legend>Translation settings</legend>\
          <p class=\"note\">Translate a chapter on demand from the reader. Nothing is sent \
          anywhere until you press a translate button, and the original text is never modified.</p>\
          <dl>\
-         <dt>Enabled</dt>\
-         <dd><label class=\"check\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{}> \
+         <dt>Enable</dt>\
+         <dd><label class=\"check\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{enabled_checked}> \
          Show translation controls in the reader</label></dd>\
          <dt><label for=\"translation_target\">Target language</label></dt>\
          <dd><select id=\"translation_target\" name=\"target\">{targets}</select></dd>\
-         <dt><label for=\"translation_preset\">Engine</label></dt>\
+         <dt><label for=\"translation_preset\">Provider</label></dt>\
          <dd><select id=\"translation_preset\" name=\"preset\">{presets_html}</select>\
          <p class=\"note\">“Inference” calls an LLM API (chapter text leaves this machine). \
-         “Local” calls a translation model or service you already run (nothing leaves it).</p>\
-         <details class=\"preset-hints\"><summary>Model examples per provider</summary>\
-         <ul>{hints}</ul></details></dd>\
-         <dt><label for=\"translation_endpoint\">Endpoint</label></dt>\
-         <dd><input id=\"translation_endpoint\" type=\"text\" name=\"endpoint\" \
-         value=\"{endpoint}\" placeholder=\"{endpoint_placeholder}\">\
-         <p class=\"note\">Leave blank to use the provider default shown as placeholder.</p></dd>\
-         <dt><label for=\"translation_model\">Model</label></dt>\
-         <dd><input id=\"translation_model\" type=\"text\" name=\"model\" value=\"{model}\" \
-         placeholder=\"{model_hint}\">\
-         <p class=\"note\">Free-text model id; provider catalogs change, so no default is forced. \
-         Ignored by LibreTranslate.</p></dd>\
+         “Local” calls a translation model or service you already run (nothing leaves it).</p></dd>\
          <dt><label for=\"translation_key\">API key</label></dt>\
          <dd><input id=\"translation_key\" type=\"password\" name=\"api_key\" value=\"\" \
          autocomplete=\"new-password\" placeholder=\"{key_placeholder}\">\
          <label class=\"check\"><input type=\"checkbox\" name=\"clear_key\" value=\"1\"> \
          Remove the stored key</label></dd>\
+         <dt>Connect</dt>\
+         <dd><div class=\"translation-connect-row\">\
+         <button type=\"submit\" formaction=\"/session/translation/models\" formnovalidate \
+         id=\"translation_connect\">Connect</button>\
+         <span id=\"translation_connect_status\" class=\"translation-connect-status note\" \
+         aria-live=\"polite\"></span></div></dd>\
+         <dt data-endpoint-row{endpoint_hidden}><label for=\"translation_endpoint\">Endpoint</label></dt>\
+         <dd data-endpoint-row{endpoint_hidden}><input id=\"translation_endpoint\" type=\"text\" \
+         name=\"endpoint\" value=\"{endpoint}\" placeholder=\"{endpoint_placeholder}\">\
+         <p class=\"note\">Leave blank to use the provider default shown as placeholder.</p></dd>\
+         <dt><label for=\"translation_model\">Model</label></dt>\
+         <dd><select id=\"translation_model_select\"{select_name_attr} class=\"translation-model-select\" \
+         aria-label=\"Available models\"{select_hidden}>{model_options}</select>\
+         <input id=\"translation_model\" type=\"text\"{input_name_attr} value=\"{model}\" \
+         placeholder=\"{model_hint}\"{input_hidden}>\
+         <p id=\"translation_model_note\" class=\"note\">{model_note}</p></dd>\
          <dt><label for=\"translation_chunk\">Text per request</label></dt>\
          <dd><input id=\"translation_chunk\" type=\"number\" name=\"chunk_chars\" \
          min=\"{chunk_min}\" max=\"{chunk_max}\" step=\"100\" value=\"{chunk}\">\
          <p class=\"note\">Characters of source text batched per Inference API call. \
          Local engines always translate one paragraph per request.</p></dd>\
          <dt>Options</dt>\
-         <dd><label class=\"check\"><input type=\"checkbox\" name=\"notes\" value=\"1\"{}> \
+         <dd><label class=\"check\"><input type=\"checkbox\" name=\"notes\" value=\"1\"{notes_checked}> \
          Translate chapter notes too</label>\
-         <label class=\"check\"><input type=\"checkbox\" name=\"auto_show\" value=\"1\"{}> \
+         <label class=\"check\"><input type=\"checkbox\" name=\"auto_show\" value=\"1\"{auto_show_checked}> \
          Show a cached translation automatically</label></dd>\
          <dt><label for=\"translation_glossary\">Glossary (optional)</label></dt>\
          <dd><textarea id=\"translation_glossary\" name=\"glossary\" rows=\"5\" \
@@ -221,16 +312,22 @@ fn settings_form(view: &TranslationPrefsView<'_>) -> String {
          <p class=\"note\">{key_note} Keys are encrypted at rest (AES-256-GCM) and never \
          displayed again.</p>\
          </fieldset></form>",
-        checked(config.enabled),
-        checked(config.translate_notes),
-        checked(config.auto_show),
+        enabled_checked = checked(config.enabled),
+        notes_checked = checked(config.translate_notes),
+        auto_show_checked = checked(config.auto_show),
         targets = targets,
         presets_html = presets_html,
-        hints = hints,
+        endpoint_hidden = endpoint_hidden,
         endpoint = escape(&config.endpoint_override),
         endpoint_placeholder = escape(config.preset.endpoint),
-        model = escape(config.model.trim()),
+        select_name_attr = select_name_attr,
+        select_hidden = select_hidden,
+        model_options = model_options,
+        input_name_attr = input_name_attr,
+        model = escape(model_input_value),
         model_hint = escape(config.preset.model_hint),
+        input_hidden = input_hidden,
+        model_note = model_note,
         key_placeholder = if config.api_key.is_some() {
             "stored — leave blank to keep"
         } else {
@@ -272,7 +369,7 @@ fn runs_table(runs: &[TranslationRunRow]) -> String {
     format!(
         "<h3 class=\"heading\">Recent runs</h3>\
          <table class=\"translation-runs\"><thead><tr><th>When</th><th>Work</th><th>Target</th>\
-         <th>Engine</th><th>Blocks</th><th>Chars</th><th>Time</th><th>Outcome</th>\
+         <th>Provider</th><th>Blocks</th><th>Chars</th><th>Time</th><th>Outcome</th>\
          <th>Error</th></tr></thead><tbody>{rows}</tbody></table>"
     )
 }
@@ -400,6 +497,7 @@ mod tests {
             config,
             languages: languages::LANGUAGES,
             presets: presets::PRESETS,
+            discovered_models: &[],
             blocks_cached: 3,
             runs,
             notice: None,
@@ -429,6 +527,53 @@ mod tests {
         assert!(!page.contains("sk-hidden-value"), "key leaked: {page}");
         assert!(page.contains("Data consent"), "{page}");
         assert!(page.contains("Save &amp; test translation"), "{page}");
+        assert!(
+            page.contains("<dt data-endpoint-row hidden><label for=\"translation_endpoint\">Endpoint</label></dt>"),
+            "nano-gpt hides endpoint by default: {page}"
+        );
+        let order = [
+            "<dt>Enable</dt>",
+            "<label for=\"translation_target\">Target language</label>",
+            "<label for=\"translation_preset\">Provider</label>",
+            "<label for=\"translation_key\">API key</label>",
+            "<dt>Connect</dt>",
+            "<label for=\"translation_endpoint\">Endpoint</label>",
+            "<label for=\"translation_model\">Model</label>",
+            "<label for=\"translation_chunk\">Text per request</label>",
+        ];
+        let mut prev = 0;
+        for marker in order {
+            let pos = page.find(marker).expect("field present");
+            assert!(pos > prev, "{marker} out of order in {page}");
+            prev = pos;
+        }
+    }
+
+    #[test]
+    fn endpoint_visibility_and_discovered_model_select_render_as_expected() {
+        let mut local = config();
+        local.preset = presets::by_id("ollama");
+        let models = vec![
+            "maternion/hy-mt2:7b".to_string(),
+            "translategemma:4b".to_string(),
+        ];
+        let runs: &[TranslationRunRow] = &[];
+        let mut v = view(&local, runs);
+        v.discovered_models = &models;
+        let page =
+            translation_prefs_page(&PageContext::new("Translation", NavSection::Session), &v);
+        assert!(
+            page.contains(
+                "<dt data-endpoint-row><label for=\"translation_endpoint\">Endpoint</label></dt>"
+            ),
+            "local provider shows endpoint: {page}"
+        );
+        assert!(
+            page.contains("<select id=\"translation_model_select\" name=\"model\""),
+            "discovered models appear in visible select: {page}"
+        );
+        assert!(page.contains("maternion/hy-mt2:7b"), "{page}");
+        assert!(page.contains("translategemma:4b"), "{page}");
     }
 
     #[test]

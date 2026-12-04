@@ -914,3 +914,176 @@ async fn local_engine_translates_chinese_per_paragraph_without_batch_markers() {
     assert!(requests[2].body.contains(p2_zh), "{}", requests[2].body);
     assert!(!requests[2].body.contains(p1_zh), "{}", requests[2].body);
 }
+
+#[tokio::test]
+async fn connect_discovers_models_for_openai_gemini_and_libretranslate() {
+    let provider = Server::start(vec![
+        (
+            "GET /v1/models".to_string(),
+            Response::json(
+                r#"{"data":[{"id":"translategemma:4b"},{"id":"maternion/hy-mt2:7b"}]}"#.to_string(),
+            ),
+        ),
+        (
+            "GET /v1beta/models".to_string(),
+            Response::json(
+                r#"{"models":[{"name":"models/gemini-3-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]}"#.to_string(),
+            ),
+        ),
+        (
+            "GET /languages".to_string(),
+            Response::json(r#"[{"code":"en","name":"English"},{"code":"zh","name":"Chinese"}]"#.to_string()),
+        ),
+        (
+            "GET /err/models".to_string(),
+            Response::json(r#"{"error":{"message":"invalid key sk-leaked-connect"}}"#.to_string())
+                .with_status(401),
+        ),
+    ]);
+    let app = start_app_with_provider("connect-models", true, provider).await;
+    let http = client();
+
+    // 1. OpenAI-compatible / Ollama model discovery (JSON).
+    let resp = http
+        .post(format!("{}/session/translation/models", app.root))
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form(&[
+            ("preset", "ollama"),
+            ("endpoint", &format!("{}/v1", app.provider.url())),
+        ]))
+        .send()
+        .await
+        .expect("connect ollama");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let json: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(json["ok"], true, "{json}");
+    assert_eq!(
+        json["models"],
+        serde_json::json!(["maternion/hy-mt2:7b", "translategemma:4b"])
+    );
+
+    // 2. Gemini native model discovery (x-goog-api-key, filters out non-generateContent).
+    let resp = http
+        .post(format!("{}/session/translation/models", app.root))
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form(&[
+            ("preset", "gemini"),
+            ("endpoint", &format!("{}/v1beta", app.provider.url())),
+            ("api_key", "ai-studio-connect-key"),
+        ]))
+        .send()
+        .await
+        .expect("connect gemini");
+    let json: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(json["ok"], true, "{json}");
+    assert_eq!(json["models"], serde_json::json!(["gemini-3-flash"]));
+
+    // 3. LibreTranslate language check.
+    let resp = http
+        .post(format!("{}/session/translation/models", app.root))
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form(&[
+            ("preset", "libretranslate"),
+            ("endpoint", &app.provider.url()),
+        ]))
+        .send()
+        .await
+        .expect("connect libretranslate");
+    let json: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(json["ok"], true, "{json}");
+    assert!(
+        json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("2 language(s)"),
+        "{json}"
+    );
+
+    // 4. Error redacts pasted API key and never forwards a previously saved key to a new provider.
+    save_prefs(
+        &app,
+        &prefs_form(
+            &format!("{}/v1", app.provider.url()),
+            "custom-openai",
+            "test-model",
+            "sk-saved-other-provider",
+        ),
+    )
+    .await;
+    let resp = http
+        .post(format!("{}/session/translation/models", app.root))
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form(&[
+            ("preset", "openrouter"),
+            ("endpoint", &format!("{}/err", app.provider.url())),
+            ("api_key", "sk-leaked-connect"),
+        ]))
+        .send()
+        .await
+        .expect("connect error");
+    let json: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(json["ok"], false, "{json}");
+    let err_msg = json["error"].as_str().unwrap_or("");
+    assert!(!err_msg.contains("sk-leaked-connect"), "{err_msg}");
+    assert!(err_msg.contains("[redacted]"), "{err_msg}");
+
+    // Switching to another preset without an API key does not reuse sk-saved-other-provider.
+    let resp = http
+        .post(format!("{}/session/translation/models", app.root))
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form(&[
+            ("preset", "openrouter"),
+            ("endpoint", &format!("{}/v1", app.provider.url())),
+        ]))
+        .send()
+        .await
+        .expect("connect missing key");
+    let json: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(json["ok"], false, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("API key is required"),
+        "{json}"
+    );
+
+    // 5. No-JS fallback renders HTML with the discovered <select name="model">.
+    let resp = http
+        .post(format!("{}/session/translation/models", app.root))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form(&[
+            ("preset", "ollama"),
+            ("endpoint", &format!("{}/v1", app.provider.url())),
+            ("target", "en"),
+        ]))
+        .send()
+        .await
+        .expect("connect no-js");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let html = resp.text().await.expect("html");
+    assert!(
+        html.contains("<select id=\"translation_model_select\" name=\"model\""),
+        "{html}"
+    );
+    assert!(html.contains("maternion/hy-mt2:7b"), "{html}");
+
+    let requests = app.provider.requests();
+    assert!(
+        requests.iter().all(|req| req.header("cookie").is_none()),
+        "AO3 cookies must never be sent to translation endpoints"
+    );
+    let gemini_req = requests
+        .iter()
+        .find(|req| req.path == "/v1beta/models")
+        .expect("gemini request");
+    assert_eq!(
+        gemini_req.header("x-goog-api-key"),
+        Some("ai-studio-connect-key")
+    );
+}

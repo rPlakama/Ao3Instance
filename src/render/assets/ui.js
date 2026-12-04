@@ -542,3 +542,242 @@
         });
     }
 })();
+
+/* Translation preferences: conditional Endpoint visibility, live Consent host
+   updates, and Connect (`POST /session/translation/models`) model dropdown. */
+(function () {
+    "use strict";
+
+    var form = document.querySelector("form[data-translation-form]");
+    if (!form) return;
+
+    var presetSelect = form.querySelector("#translation_preset");
+    var endpointRows = form.querySelectorAll("[data-endpoint-row]");
+    var endpointInput = form.querySelector("#translation_endpoint");
+    var keyInput = form.querySelector("#translation_key");
+    var clearKeyInput = form.querySelector('input[name="clear_key"]');
+    var connectButton = form.querySelector("#translation_connect");
+    var connectStatus = form.querySelector("#translation_connect_status");
+    var modelSelect = form.querySelector("#translation_model_select");
+    var modelInput = form.querySelector("#translation_model");
+    var modelNote = form.querySelector("#translation_model_note");
+    var consentRemote = form.querySelector("[data-consent-remote]");
+    var consentLocal = form.querySelector("[data-consent-local]");
+    var consentHost = form.querySelector("[data-consent-host]");
+
+    if (!presetSelect || !endpointInput || !modelSelect || !modelInput) return;
+
+    // Ensure JS-managed submissions always read `model` from `#translation_model`.
+    modelSelect.removeAttribute("name");
+    modelInput.setAttribute("name", "model");
+    if (!modelSelect.hidden && modelSelect.value && modelSelect.value !== "__custom__") {
+        modelInput.value = modelSelect.value;
+    }
+
+    function selectedOption() {
+        return presetSelect.options[presetSelect.selectedIndex] || null;
+    }
+
+    function extractHost(url) {
+        var trimmed = (url || "").trim();
+        var schemeIdx = trimmed.indexOf("://");
+        if (schemeIdx === -1) return "";
+        var rest = trimmed.slice(schemeIdx + 3);
+        var authority = rest.split("/")[0] || "";
+        if (authority.charAt(0) === "[") {
+            var end = authority.indexOf("]");
+            return end === -1 ? authority.slice(1) : authority.slice(1, end);
+        }
+        return authority.split(":")[0] || "";
+    }
+
+    function isLoopback(host) {
+        var h = (host || "").toLowerCase();
+        return h === "localhost" || h === "::1" || h.indexOf("127.") === 0;
+    }
+
+    function isLocalPreset(id) {
+        return id === "ollama" || id === "llamacpp" || id === "libretranslate";
+    }
+
+    function setConnectStatus(text, kind) {
+        if (!connectStatus) return;
+        connectStatus.textContent = text || "";
+        connectStatus.classList.remove("is-error", "is-ok");
+        if (kind === "error") {
+            connectStatus.classList.add("is-error");
+        } else if (kind === "ok") {
+            connectStatus.classList.add("is-ok");
+        }
+    }
+
+    function resetModelList() {
+        modelSelect.hidden = true;
+        modelSelect.textContent = "";
+        modelInput.hidden = false;
+        setConnectStatus("", "");
+    }
+
+    function syncConsent(opt) {
+        if (!consentRemote || !consentLocal) return;
+        var customUrl = endpointInput.value.trim();
+        var effectiveUrl = customUrl || opt.getAttribute("data-endpoint") || "";
+        var host = extractHost(effectiveUrl) || opt.getAttribute("data-host") || "the configured provider";
+        var inference = !isLocalPreset(opt.value);
+        var needsConsent = inference && effectiveUrl !== "" && !isLoopback(host);
+
+        consentRemote.hidden = !needsConsent;
+        consentLocal.hidden = needsConsent;
+        if (consentHost) {
+            consentHost.textContent = host;
+        }
+        if (!needsConsent) {
+            consentLocal.textContent = inference
+                ? "Loopback inference endpoint: nothing leaves this machine."
+                : "Local provider: chapter text stays on this machine.";
+        }
+    }
+
+    function syncProviderUi(isUserChange) {
+        var opt = selectedOption();
+        if (!opt) return;
+        var showsEndpoint = opt.getAttribute("data-shows-endpoint") === "1";
+        var defaultEndpoint = opt.getAttribute("data-endpoint") || "";
+        var modelHint = opt.getAttribute("data-model-hint") || "";
+        var protocol = opt.getAttribute("data-protocol") || "";
+
+        if (isUserChange && !showsEndpoint) {
+            endpointInput.value = "";
+        }
+        var hideEndpoint = !showsEndpoint && (isUserChange || endpointInput.value.trim() === "");
+        for (var i = 0; i < endpointRows.length; i++) {
+            endpointRows[i].hidden = hideEndpoint;
+        }
+
+        endpointInput.placeholder = defaultEndpoint;
+        modelInput.placeholder = modelHint;
+        if (modelNote) {
+            modelNote.textContent = protocol === "libretranslate"
+                ? "Ignored by LibreTranslate; it uses its installed language packs."
+                : "Click Connect to load available models from the provider, or type a model id.";
+        }
+        if (isUserChange) {
+            resetModelList();
+        }
+        syncConsent(opt);
+    }
+
+    function populateModels(models) {
+        modelSelect.textContent = "";
+        var current = modelInput.value.trim();
+        var matched = false;
+
+        for (var i = 0; i < models.length; i++) {
+            var opt = document.createElement("option");
+            opt.value = models[i];
+            opt.textContent = models[i];
+            if (models[i] === current) {
+                opt.selected = true;
+                matched = true;
+            }
+            modelSelect.appendChild(opt);
+        }
+
+        var customOpt = document.createElement("option");
+        customOpt.value = "__custom__";
+        customOpt.textContent = "Enter custom model id\u2026";
+        modelSelect.appendChild(customOpt);
+
+        if (!matched && models.length > 0) {
+            modelSelect.selectedIndex = 0;
+            modelInput.value = models[0];
+        }
+        modelSelect.hidden = false;
+        modelInput.hidden = true;
+    }
+
+    presetSelect.addEventListener("change", function () {
+        syncProviderUi(true);
+    });
+
+    endpointInput.addEventListener("input", function () {
+        var opt = selectedOption();
+        if (opt) syncConsent(opt);
+        if (!modelSelect.hidden) {
+            resetModelList();
+        }
+    });
+
+    modelSelect.addEventListener("change", function () {
+        if (modelSelect.value === "__custom__") {
+            modelInput.hidden = false;
+            modelInput.focus();
+        } else {
+            modelInput.value = modelSelect.value;
+            modelInput.hidden = true;
+        }
+    });
+
+    if (connectButton && typeof window.fetch === "function") {
+        connectButton.addEventListener("click", function (event) {
+            event.preventDefault();
+            var opt = selectedOption();
+            if (!opt) return;
+
+            var params = new URLSearchParams();
+            params.set("preset", presetSelect.value);
+            if (!endpointRows.length || !endpointRows[0].hidden || endpointInput.value.trim() !== "") {
+                params.set("endpoint", endpointInput.value.trim());
+            }
+            if (keyInput && keyInput.value.trim() !== "") {
+                params.set("api_key", keyInput.value);
+            }
+            if (clearKeyInput && clearKeyInput.checked) {
+                params.set("clear_key", "1");
+            }
+
+            connectButton.disabled = true;
+            setConnectStatus("Connecting\u2026", "");
+
+            window.fetch("/session/translation/models", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: {
+                    Accept: "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
+                },
+                body: params.toString()
+            })
+                .then(function (resp) {
+                    return resp.json().then(function (data) {
+                        if (!resp.ok && (!data || typeof data.ok !== "boolean")) {
+                            throw new Error("HTTP " + resp.status);
+                        }
+                        return data;
+                    });
+                })
+                .then(function (data) {
+                    if (!data || !data.ok) {
+                        setConnectStatus((data && data.error) || "Connection failed.", "error");
+                        return;
+                    }
+                    setConnectStatus(data.message || "Connected.", "ok");
+                    if (Array.isArray(data.models) && data.models.length > 0) {
+                        populateModels(data.models);
+                    } else {
+                        modelSelect.hidden = true;
+                        modelSelect.textContent = "";
+                        modelInput.hidden = false;
+                    }
+                })
+                .catch(function (err) {
+                    setConnectStatus((err && err.message) || "Connection failed.", "error");
+                })
+                .finally(function () {
+                    connectButton.disabled = false;
+                });
+        });
+    }
+
+    syncProviderUi(false);
+})();
