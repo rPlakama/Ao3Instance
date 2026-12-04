@@ -242,6 +242,7 @@ async fn record_failure(
         | CoreError::TranslationDisabled
         | CoreError::TranslationUnavailable(_)
         | CoreError::TranslationFailed(_)
+        | CoreError::TranslationMalformed(_)
         | CoreError::TranslationRefused(_) => None,
     };
     state
@@ -407,6 +408,7 @@ fn outcome_for(error: &CoreError) -> &'static str {
         | CoreError::TranslationDisabled
         | CoreError::TranslationUnavailable(_)
         | CoreError::TranslationFailed(_)
+        | CoreError::TranslationMalformed(_)
         | CoreError::TranslationRefused(_) => "failed",
     }
 }

@@ -94,6 +94,10 @@ pub const TRANSLATION_MAX_GLOSSARY_BYTES: usize = 8_000;
 pub const TRANSLATION_RUN_RETENTION: i64 = 200;
 /// Finished/running job statuses kept in memory for the progress page.
 pub const TRANSLATION_JOBS_KEPT: usize = 20;
+/// Maximum tries for a single failed segment (HTML attempts + plain-text fallback).
+pub const TRANSLATION_SEGMENT_MAX_TRIES: usize = 4;
+/// Hard cap on top-level blocks per LLM batch request.
+pub const TRANSLATION_MAX_BATCH_BLOCKS: usize = 20;
 /// Small English sample used by "Save & test translation".
 pub const TRANSLATION_PROBE_TEXT: &str =
     "The moon rose over the silent city, and the river carried its light to the sea.";

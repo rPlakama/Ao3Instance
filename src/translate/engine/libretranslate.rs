@@ -100,7 +100,7 @@ impl LibreTranslateEngine {
             }
         };
         if blocks.len() != request.blocks.len() {
-            return Err(Error::TranslationFailed(format!(
+            return Err(Error::TranslationMalformed(format!(
                 "LibreTranslate returned {} segments for {} blocks",
                 blocks.len(),
                 request.blocks.len()

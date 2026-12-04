@@ -101,7 +101,7 @@ impl Engine {
             Self::Libre(engine) => engine.translate(request).await?,
         };
         if translated.len() != request.blocks.len() {
-            return Err(Error::TranslationFailed(format!(
+            return Err(Error::TranslationMalformed(format!(
                 "provider returned {} segments for {} blocks",
                 translated.len(),
                 request.blocks.len()
@@ -299,6 +299,17 @@ pub(crate) fn redact(message: &str, key: Option<&SecretString>) -> String {
     clipped
 }
 
+/// Parses a provider response into segments, mapping marker mismatches to
+/// [`Error::TranslationMalformed`] so the runner can retry or bisect.
+pub(super) fn parse_batch_content(
+    content: &str,
+    request: &BatchRequest<'_>,
+) -> Result<Vec<String>> {
+    super::prompt::parse_response_detailed(content, request.blocks.len(), request.nonce).map_err(
+        |err| Error::TranslationMalformed(format!("provider returned a malformed batch ({err})")),
+    )
+}
+
 /// Token budget for one batch: scales with script density plus headroom.
 pub(crate) fn max_output_tokens(request: &BatchRequest<'_>) -> u32 {
     let (mut cjk, mut non_cjk) = (0usize, 0usize);
@@ -307,7 +318,12 @@ pub(crate) fn max_output_tokens(request: &BatchRequest<'_>) -> u32 {
         cjk += block_cjk;
         non_cjk += block_non_cjk;
     }
-    u32::try_from(non_cjk / 2 + cjk * 2 + 512)
+    let marker_overhead = if request.blocks.len() > 1 {
+        request.blocks.len() * 24
+    } else {
+        0
+    };
+    u32::try_from(non_cjk / 2 + cjk * 3 + marker_overhead + 512)
         .unwrap_or(8_192)
         .clamp(512, 8_192)
 }

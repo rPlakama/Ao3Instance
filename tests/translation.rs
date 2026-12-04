@@ -1313,3 +1313,159 @@ async fn single_chapter_parallelizes_paragraphs_across_workers() {
         4
     );
 }
+
+#[tokio::test]
+async fn malformed_batch_splits_down_to_single_segments_and_succeeds() {
+    let p1_en = "First original paragraph from the chapter with enough length.";
+    let p2_en = "Second original paragraph from the chapter with enough length.";
+    let p1_pt = "<p>Primeiro parágrafo traduzido com tamanho suficiente para validar.</p>";
+    let p2_pt = "<p>Segundo parágrafo traduzido com tamanho suficiente para validar.</p>";
+
+    let provider = Server::start_sequence(vec![(
+        "POST /v1/chat/completions".to_string(),
+        vec![
+            Response::json(
+                r#"{"choices":[{"message":{"content":"Unframed translation without segment markers."},"finish_reason":"stop"}]}"#,
+            ),
+            Response::json(
+                r#"{"choices":[{"message":{"content":"Still missing segment markers on strict retry."},"finish_reason":"stop"}]}"#,
+            ),
+            Response::json(format!(
+                r#"{{"choices":[{{"message":{{"content":{}}},"finish_reason":"stop"}}]}}"#,
+                serde_json::json!(p1_pt)
+            )),
+            Response::json(format!(
+                r#"{{"choices":[{{"message":{{"content":{}}},"finish_reason":"stop"}}]}}"#,
+                serde_json::json!(p2_pt)
+            )),
+        ],
+    )]);
+    let app = start_app_with_provider("split-malformed", true, provider).await;
+
+    let mut page = parse_work_page(
+        &std::fs::read_to_string("tests/fixtures/work_single.html").expect("fixture"),
+    )
+    .expect("fixture parses");
+    page.ao3_id = "12345".into();
+    page.language = Some("English".into());
+    page.chapter_count = 1;
+    page.chapters[0].title = None;
+    page.chapters[0].body_html = format!("<p>{p1_en}</p><p>&nbsp;</p><p>{p2_en}</p>");
+    page.chapters[0].notes_html = None;
+    app.store.upsert_work(&page, "hash").await.expect("seed");
+
+    save_prefs(
+        &app,
+        &prefs_form(
+            &format!("{}/v1", app.provider.url()),
+            "custom-openai",
+            "test-model",
+            "sk-secret-value",
+        ),
+    )
+    .await;
+
+    let (status, _) = start_translation(&app, 1).await;
+    assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
+    let reader = wait_for_job(&app).await;
+    let rendered = get_text(&app, &reader).await;
+    assert!(
+        rendered.contains("Primeiro parágrafo traduzido"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Segundo parágrafo traduzido"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<p>\u{00a0}</p>") || rendered.contains("<p>&nbsp;</p>"),
+        "spacer paragraph preserved untouched: {rendered}"
+    );
+
+    let requests = app.provider.requests();
+    assert_eq!(requests.len(), 4, "2 batch attempts + 2 split singles");
+    assert!(
+        requests[1]
+            .body
+            .contains("previous answer lost or merged a segment"),
+        "second attempt uses strict retry prompt: {}",
+        requests[1].body
+    );
+    assert!(
+        !requests[2].body.contains("[[[SEG:"),
+        "split single 1 omits markers: {}",
+        requests[2].body
+    );
+    assert!(
+        !requests[3].body.contains("[[[SEG:"),
+        "split single 2 omits markers: {}",
+        requests[3].body
+    );
+}
+
+#[tokio::test]
+async fn failed_segment_retries_up_to_four_times_and_recovers() {
+    let provider = Server::start_sequence(vec![(
+        "POST /v1/chat/completions".to_string(),
+        vec![
+            Response::json(
+                r#"{"choices":[{"message":{"content":"<p>ok</p>"},"finish_reason":"stop"}]}"#,
+            ),
+            Response::json(
+                r#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#,
+            ),
+            Response::json(r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#),
+            Response::json(format!(
+                r#"{{"choices":[{{"message":{{"content":{}}},"finish_reason":"stop"}}]}}"#,
+                serde_json::json!(TRANSLATED)
+            )),
+        ],
+    )]);
+    let app = start_app_with_provider("four-tries-ok", true, provider).await;
+    seed_work(&app.store, 1).await;
+    save_prefs(
+        &app,
+        &prefs_form(
+            &format!("{}/v1", app.provider.url()),
+            "custom-openai",
+            "test-model",
+            "sk-secret-value",
+        ),
+    )
+    .await;
+
+    let (status, _) = start_translation(&app, 1).await;
+    assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
+    let reader = wait_for_job(&app).await;
+    let rendered = get_text(&app, &reader).await;
+    assert!(rendered.contains(TRANSLATED), "{rendered}");
+    assert_eq!(app.provider.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn failed_segment_stops_after_four_tries_with_clear_error() {
+    let provider = Server::start(vec![(
+        "POST /v1/chat/completions".to_string(),
+        Response::json(r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#),
+    )]);
+    let app = start_app_with_provider("four-tries-fail", true, provider).await;
+    seed_work(&app.store, 1).await;
+    save_prefs(
+        &app,
+        &prefs_form(
+            &format!("{}/v1", app.provider.url()),
+            "custom-openai",
+            "test-model",
+            "sk-secret-value",
+        ),
+    )
+    .await;
+
+    let (status, _) = start_translation(&app, 1).await;
+    assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
+    let failed = wait_for_job_result(&app, None).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    let error = failed["error"].as_str().unwrap_or("");
+    assert!(error.contains("4 tries"), "{error}");
+    assert_eq!(app.provider.requests().len(), 4);
+}

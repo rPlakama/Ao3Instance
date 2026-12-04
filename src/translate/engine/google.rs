@@ -11,7 +11,7 @@ use crate::crypto::SecretString;
 use crate::error::{Error, Result};
 
 use super::{
-    BatchRequest, ModelDiscovery, endpoint_path, get_json, max_output_tokens,
+    BatchRequest, ModelDiscovery, endpoint_path, get_json, max_output_tokens, parse_batch_content,
     provider_error_message, read_capped, redact, sort_dedup_models,
 };
 use crate::translate::prompt;
@@ -65,11 +65,7 @@ impl GoogleEngine {
         let value: Value = serde_json::from_str(&text)
             .map_err(|_| Error::TranslationFailed("provider returned invalid JSON".into()))?;
         let content = extract_content(&value, self.key.as_ref())?;
-        prompt::parse_response(&content, request.blocks.len(), request.nonce).ok_or_else(|| {
-            Error::TranslationFailed(
-                "provider returned a malformed batch (missing, repeated or empty segment)".into(),
-            )
-        })
+        parse_batch_content(&content, request)
     }
 
     fn generate_url(&self) -> String {
@@ -167,22 +163,29 @@ fn extract_content(value: &Value, key: Option<&SecretString>) -> Result<String> 
     let candidate = value
         .get("candidates")
         .and_then(|candidates| candidates.get(0))
-        .ok_or_else(|| Error::TranslationFailed("provider returned no candidates".into()))?;
-    if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str)
-        && matches!(
+        .ok_or_else(|| Error::TranslationMalformed("provider returned no candidates".into()))?;
+    if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+        if matches!(
             reason,
             "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "RECITATION"
-        )
-    {
-        return Err(Error::TranslationRefused(format!(
-            "the provider stopped the translation (finishReason {reason})"
-        )));
+        ) {
+            return Err(Error::TranslationRefused(format!(
+                "the provider stopped the translation (finishReason {reason})"
+            )));
+        }
+        if reason == "MAX_TOKENS" {
+            return Err(Error::TranslationMalformed(
+                "provider response was truncated at the token limit".into(),
+            ));
+        }
     }
     let parts = candidate
         .get("content")
         .and_then(|content| content.get("parts"))
         .and_then(Value::as_array)
-        .ok_or_else(|| Error::TranslationFailed("provider returned an empty candidate".into()))?;
+        .ok_or_else(|| {
+            Error::TranslationMalformed("provider returned an empty candidate".into())
+        })?;
     let mut out = String::new();
     for part in parts {
         if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -190,7 +193,7 @@ fn extract_content(value: &Value, key: Option<&SecretString>) -> Result<String> 
         }
     }
     if out.trim().is_empty() {
-        return Err(Error::TranslationFailed(
+        return Err(Error::TranslationMalformed(
             "provider returned an empty message".into(),
         ));
     }
@@ -225,6 +228,11 @@ mod tests {
         let key = SecretString::new("sk-2");
         let error = extract_content(&value, Some(&key)).unwrap_err();
         assert!(!error.to_string().contains("sk-2"), "{error}");
+        let truncated = json!({"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"partial"}]}}]});
+        assert!(matches!(
+            extract_content(&truncated, None),
+            Err(Error::TranslationMalformed(_))
+        ));
     }
 
     #[test]

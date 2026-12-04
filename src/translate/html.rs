@@ -156,7 +156,11 @@ pub fn text_of(html: &str) -> String {
 
 /// True when the fragment has at least one non-whitespace visible character.
 pub fn has_visible_text(html: &str) -> bool {
-    !text_of(html).trim().is_empty()
+    text_of(html).chars().any(|ch| !is_invisible_char(ch))
+}
+
+fn is_invisible_char(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
 }
 
 /// Returns `true` for CJK ideographs, kana, hangul, and CJK punctuation/forms.
@@ -188,7 +192,7 @@ pub(crate) fn script_counts(text: &str) -> (usize, usize) {
     (cjk, non_cjk)
 }
 
-fn effective_len(text: &str) -> usize {
+pub(crate) fn effective_len(text: &str) -> usize {
     let (cjk, non_cjk) = script_counts(text);
     non_cjk + cjk * 3
 }
@@ -207,31 +211,31 @@ pub fn accept_translation(source_html: &str, output_html: &str) -> Result<()> {
     let output_eff = effective_len(&output);
 
     if output.trim().is_empty() {
-        return Err(Error::TranslationFailed(
+        return Err(Error::TranslationMalformed(
             "the provider returned an empty translation".into(),
         ));
     }
-    if output.starts_with("[[[SEG:") || output.contains("[[[SEG:") {
-        return Err(Error::TranslationFailed(
+    if super::prompt::contains_segment_marker(&output) {
+        return Err(Error::TranslationMalformed(
             "the provider echoed the batch markers instead of translating".into(),
         ));
     }
     if source_eff >= 20 {
         let ratio = output_eff as f64 / source_eff as f64;
-        if !(0.2..=3.0).contains(&ratio) {
-            return Err(Error::TranslationFailed(format!(
+        if !(0.2..=3.5).contains(&ratio) {
+            return Err(Error::TranslationMalformed(format!(
                 "the provider returned an implausible length ({output_len} vs {source_len} chars)"
             )));
         }
     }
     if source_len >= 40 && output.trim() == source.trim() {
-        return Err(Error::TranslationFailed(
+        return Err(Error::TranslationMalformed(
             "the provider returned the source text unchanged".into(),
         ));
     }
     for href in hrefs(source_html) {
         if !output_html.contains(&href) {
-            return Err(Error::TranslationFailed(format!(
+            return Err(Error::TranslationMalformed(format!(
                 "the provider dropped a link (href {href:?})"
             )));
         }
@@ -652,9 +656,31 @@ mod tests {
         assert!(accept_translation(en, zh).is_ok());
 
         // Truncated, empty, or wildly runaway zh->en output is still rejected.
-        assert!(accept_translation(zh, "<p></p>").is_err());
-        assert!(accept_translation(zh, "<p>ok</p>").is_err());
+        assert!(matches!(
+            accept_translation(zh, "<p></p>"),
+            Err(Error::TranslationMalformed(_))
+        ));
+        assert!(matches!(
+            accept_translation(zh, "<p>ok</p>"),
+            Err(Error::TranslationMalformed(_))
+        ));
         let runaway = format!("<p>{}</p>", "word ".repeat(200));
-        assert!(accept_translation(zh, &runaway).is_err());
+        assert!(matches!(
+            accept_translation(zh, &runaway),
+            Err(Error::TranslationMalformed(_))
+        ));
+        assert!(matches!(
+            accept_translation(zh, &format!("[[SEG:x:1]] {en}")),
+            Err(Error::TranslationMalformed(_))
+        ));
+    }
+
+    #[test]
+    fn has_visible_text_ignores_whitespace_and_zero_width_spacers() {
+        assert!(!has_visible_text("<p>&nbsp;</p>"));
+        assert!(!has_visible_text("<p>　　</p>"));
+        assert!(!has_visible_text("<p>&#x200b;</p>"));
+        assert!(!has_visible_text("<hr>"));
+        assert!(has_visible_text("<p>Hi</p>"));
     }
 }

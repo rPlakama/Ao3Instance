@@ -62,6 +62,8 @@ pub enum Error {
     TranslationUnavailable(String),
     /// The translation provider answered with an error or unusable output.
     TranslationFailed(String),
+    /// The translation provider returned a malformed/truncated batch or invalid segment output.
+    TranslationMalformed(String),
     /// The provider refused the content (safety filter).
     TranslationRefused(String),
 }
@@ -121,6 +123,7 @@ impl fmt::Display for Error {
                 write!(f, "translation provider unavailable: {msg}")
             }
             Self::TranslationFailed(msg) => write!(f, "translation failed: {msg}"),
+            Self::TranslationMalformed(msg) => write!(f, "translation failed: {msg}"),
             Self::TranslationRefused(msg) => {
                 write!(f, "translation provider refused the content: {msg}")
             }

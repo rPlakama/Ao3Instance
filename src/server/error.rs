@@ -151,7 +151,7 @@ impl From<Error> for AppError {
             Error::TranslationUnavailable(message) => Self::Unavailable(format!(
                 "The translation provider is unavailable: {message}"
             )),
-            Error::TranslationFailed(message) => {
+            Error::TranslationFailed(message) | Error::TranslationMalformed(message) => {
                 Self::Upstream(format!("Translation failed: {message}"))
             }
             Error::TranslationRefused(message) => Self::Upstream(format!(

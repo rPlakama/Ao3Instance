@@ -453,6 +453,7 @@ fn solver_error_kind(error: &Error) -> &'static str {
         | Error::TranslationDisabled
         | Error::TranslationUnavailable(_)
         | Error::TranslationFailed(_)
+        | Error::TranslationMalformed(_)
         | Error::TranslationRefused(_) => "solver_error",
     }
 }

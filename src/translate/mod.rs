@@ -205,7 +205,7 @@ fn plan_block(
         )));
     }
     let hash = crate::store::sha256_hex(source_html.as_bytes());
-    let cached_entry = if kind == "title" || chars > 0 {
+    let cached_entry = if kind == "title" || html::has_visible_text(source_html) {
         cache.get(&(kind.to_string(), hash.clone())).cloned()
     } else {
         // Whitespace/comment-only fragments are copied through untouched.
@@ -297,7 +297,7 @@ pub(crate) fn chapter_batches(
     }
     let total_chars: usize = html_blocks
         .iter()
-        .map(|block| html::text_of(block).chars().count())
+        .map(|block| html::effective_len(&html::text_of(block)))
         .sum();
     let effective = total_chars.div_ceil(workers).clamp(1, config.chunk_chars);
     prompt::batches(html_blocks, effective)
@@ -321,28 +321,184 @@ impl JobRunner {
         batch_index: usize,
         indices: &[usize],
     ) -> Result<()> {
-        let blocks: Vec<String> = indices
-            .iter()
-            .map(|index| missing[*index].source_html.clone())
-            .collect();
-        let nonce = format!("{}-c{chapter_idx}-b{batch_index}", self.job.id);
-        let batch_request = BatchRequest {
-            source_hint,
-            target: self.config.target,
-            blocks: &blocks,
-            glossary: &self.config.glossary,
-            nonce: &nonce,
-            strict: false,
-        };
-        let translated = self.engine.translate(&batch_request).await?;
-        let mut rows: Vec<String> = Vec::with_capacity(indices.len());
-        for (slot, index) in indices.iter().enumerate() {
-            let block = &missing[*index];
-            let candidate = translated.get(slot).cloned().unwrap_or_default();
-            let cleaned =
-                clean_block(&self.engine, &self.config, source_hint, block, &candidate).await?;
-            rows.push(cleaned);
+        let mut pending: VecDeque<(String, Vec<usize>, bool)> = VecDeque::from([(
+            format!("{}-c{chapter_idx}-b{batch_index}", self.job.id),
+            indices.to_vec(),
+            false,
+        )]);
+        while let Some((tag, sub_indices, is_split)) = pending.pop_front() {
+            if self.job.is_cancelled() {
+                return Ok(());
+            }
+            if sub_indices.len() == 1 {
+                let row = self
+                    .translate_segment(source_hint, &missing[sub_indices[0]], &tag, None)
+                    .await?;
+                self.persist_blocks(chapter_idx, missing, &sub_indices, &[row])
+                    .await?;
+                continue;
+            }
+            let blocks: Vec<String> = sub_indices
+                .iter()
+                .map(|index| missing[*index].source_html.clone())
+                .collect();
+            match self
+                .translate_multi_batch(source_hint, &blocks, &tag, is_split)
+                .await
+            {
+                Ok(translated) => {
+                    let mut rows: Vec<String> = Vec::with_capacity(sub_indices.len());
+                    for (slot, index) in sub_indices.iter().enumerate() {
+                        if self.job.is_cancelled() {
+                            return Ok(());
+                        }
+                        let cleaned = self
+                            .translate_segment(
+                                source_hint,
+                                &missing[*index],
+                                &format!("{tag}-s{slot}"),
+                                translated.get(slot).map(String::as_str),
+                            )
+                            .await?;
+                        rows.push(cleaned);
+                    }
+                    self.persist_blocks(chapter_idx, missing, &sub_indices, &rows)
+                        .await?;
+                }
+                Err(Error::TranslationMalformed(_)) => {
+                    let mid = sub_indices.len() / 2;
+                    let left = sub_indices[..mid].to_vec();
+                    let right = sub_indices[mid..].to_vec();
+                    pending.push_front((format!("{tag}b"), right, true));
+                    pending.push_front((format!("{tag}a"), left, true));
+                }
+                Err(error) => return Err(error),
+            }
         }
+        Ok(())
+    }
+
+    async fn translate_multi_batch(
+        &self,
+        source_hint: Option<&str>,
+        blocks: &[String],
+        tag: &str,
+        is_split: bool,
+    ) -> Result<Vec<String>> {
+        let first = self
+            .engine
+            .translate(&BatchRequest {
+                source_hint,
+                target: self.config.target,
+                blocks,
+                glossary: &self.config.glossary,
+                nonce: tag,
+                strict: is_split,
+            })
+            .await;
+        if is_split {
+            return first;
+        }
+        match first {
+            Err(Error::TranslationMalformed(_)) if !self.job.is_cancelled() => {
+                let retry_nonce = format!("{tag}-r1");
+                self.engine
+                    .translate(&BatchRequest {
+                        source_hint,
+                        target: self.config.target,
+                        blocks,
+                        glossary: &self.config.glossary,
+                        nonce: &retry_nonce,
+                        strict: true,
+                    })
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    /// Validates one provider answer, retrying up to
+    /// [`crate::consts::TRANSLATION_SEGMENT_MAX_TRIES`] times on malformed output
+    /// with a plain-text fallback on the final try.
+    async fn translate_segment(
+        &self,
+        source_hint: Option<&str>,
+        block: &PlanBlock,
+        tag: &str,
+        initial_candidate: Option<&str>,
+    ) -> Result<String> {
+        let mut last_error: Option<String> = None;
+        if let Some(candidate) = initial_candidate {
+            match validate_segment(block, candidate) {
+                Ok(cleaned) => return Ok(cleaned),
+                Err(err) => last_error = Some(error_detail(&err)),
+            }
+        }
+
+        let max_tries = crate::consts::TRANSLATION_SEGMENT_MAX_TRIES;
+        for attempt in 1..=max_tries {
+            if self.job.is_cancelled() {
+                return Err(Error::TranslationFailed("translation cancelled".into()));
+            }
+            let is_plain_fallback = attempt == max_tries;
+            let (payload, nonce, strict) = if is_plain_fallback {
+                (
+                    html::text_of(&block.source_html),
+                    format!("{tag}-plain-{attempt}"),
+                    false,
+                )
+            } else {
+                (
+                    block.source_html.clone(),
+                    format!("{tag}-t{attempt}"),
+                    attempt > 1 || initial_candidate.is_some(),
+                )
+            };
+            let single = vec![payload];
+            let response = self
+                .engine
+                .translate(&BatchRequest {
+                    source_hint,
+                    target: self.config.target,
+                    blocks: &single,
+                    glossary: &self.config.glossary,
+                    nonce: &nonce,
+                    strict,
+                })
+                .await;
+            match response {
+                Ok(translated) => {
+                    let candidate = translated.first().map(String::as_str).unwrap_or("");
+                    let checked = if is_plain_fallback {
+                        validate_plain_fallback(block, candidate)
+                    } else {
+                        validate_segment(block, candidate)
+                    };
+                    match checked {
+                        Ok(cleaned) => return Ok(cleaned),
+                        Err(err) => last_error = Some(error_detail(&err)),
+                    }
+                }
+                Err(err @ Error::TranslationMalformed(_)) => {
+                    last_error = Some(error_detail(&err));
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        let detail = last_error.unwrap_or_else(|| "no usable translation returned".into());
+        Err(Error::TranslationMalformed(format!(
+            "segment failed after {max_tries} tries: {detail}"
+        )))
+    }
+
+    async fn persist_blocks(
+        &self,
+        chapter_idx: i64,
+        missing: &[PlanBlock],
+        indices: &[usize],
+        rows: &[String],
+    ) -> Result<()> {
         let new_blocks: Vec<NewTranslationBlock<'_>> = indices
             .iter()
             .enumerate()
@@ -645,76 +801,45 @@ pub async fn run_work_job(
     Ok(JobEnd::Done)
 }
 
-/// Validates one provider answer, retrying once alone, then falling back to a
-/// plain-text translation (formatting lost, content preserved).
-async fn clean_block(
-    engine: &Engine,
-    config: &TranslationConfig,
-    source_hint: Option<&str>,
-    block: &PlanBlock,
-    candidate: &str,
-) -> Result<String> {
+fn validate_segment(block: &PlanBlock, candidate: &str) -> Result<String> {
     if block.kind == "title" {
-        if let Some(text) = title_text(candidate) {
-            return Ok(text);
-        }
-    } else if html::accept_translation(&block.source_html, candidate).is_ok() {
-        return Ok(crate::render::sanitize(candidate));
+        return title_text(candidate).ok_or_else(|| {
+            Error::TranslationMalformed("provider returned an unusable title translation".into())
+        });
     }
+    html::accept_translation(&block.source_html, candidate)?;
+    Ok(crate::render::sanitize(candidate))
+}
 
-    let nonce = format!("retry-{}", &block.hash[..block.hash.len().min(24)]);
-    let single = vec![block.source_html.clone()];
-    let retry = engine
-        .translate(&BatchRequest {
-            source_hint,
-            target: config.target,
-            blocks: &single,
-            glossary: &config.glossary,
-            nonce: &nonce,
-            strict: true,
-        })
-        .await;
-    if let Ok(translated) = retry
-        && let Some(text) = translated.first()
-    {
-        if block.kind == "title" {
-            if let Some(text) = title_text(text) {
-                return Ok(text);
-            }
-        } else if html::accept_translation(&block.source_html, text).is_ok() {
-            return Ok(crate::render::sanitize(text));
-        }
+fn validate_plain_fallback(block: &PlanBlock, candidate: &str) -> Result<String> {
+    if prompt::contains_segment_marker(candidate) {
+        return Err(Error::TranslationMalformed(
+            "the provider echoed the batch markers instead of translating".into(),
+        ));
     }
-
-    // Last resort: translate the visible text only, keeping paragraph structure.
-    let plain = vec![html::text_of(&block.source_html)];
-    let nonce = format!("plain-{}", &block.hash[..block.hash.len().min(24)]);
-    let translated = engine
-        .translate(&BatchRequest {
-            source_hint,
-            target: config.target,
-            blocks: &plain,
-            glossary: &config.glossary,
-            nonce: &nonce,
-            strict: false,
-        })
-        .await?;
-    let text = translated.first().ok_or_else(|| {
-        Error::TranslationFailed("provider returned no fallback translation".into())
-    })?;
-    if block.kind == "title" {
-        return Ok(html::text_of(text).trim().to_string());
-    }
-    let text = html::text_of(text);
+    let text = html::text_of(candidate);
     if text.trim().is_empty() {
-        return Err(Error::TranslationFailed(
+        return Err(Error::TranslationMalformed(
             "provider returned no usable translation for a paragraph".into(),
         ));
+    }
+    if block.kind == "title" {
+        return Ok(text.trim().to_string());
     }
     Ok(html::plain_fallback(&block.source_html, &text))
 }
 
+fn error_detail(error: &Error) -> String {
+    let text = error.to_string();
+    text.strip_prefix("translation failed: ")
+        .unwrap_or(&text)
+        .to_string()
+}
+
 fn title_text(candidate: &str) -> Option<String> {
+    if prompt::contains_segment_marker(candidate) {
+        return None;
+    }
     let text = html::text_of(candidate);
     let text = text.trim();
     if text.is_empty() {
@@ -928,5 +1053,22 @@ mod tests {
             chapter_batches(&blocks, &local, 4),
             vec![vec![0], vec![1], vec![2], vec![3]]
         );
+    }
+
+    #[test]
+    fn plan_copies_nbsp_and_ideographic_spacers_without_calling_provider() {
+        let source = ChapterSource {
+            declared_language: Some("Chinese".into()),
+            title: None,
+            body_html: "<p>第一段。</p><p>&nbsp;</p><p>　　</p><hr><p>第二段。</p>".into(),
+            notes_html: None,
+        };
+        let plan = plan(&source, false, &[]).unwrap();
+        assert_eq!(plan.total_blocks(), 5);
+        assert_eq!(plan.translated_blocks(), 3);
+        let missing = plan.missing();
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].source_html, "<p>第一段。</p>");
+        assert_eq!(missing[1].source_html, "<p>第二段。</p>");
     }
 }

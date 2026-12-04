@@ -11,7 +11,7 @@ use crate::crypto::SecretString;
 use crate::error::{Error, Result};
 
 use super::{
-    BatchRequest, ModelDiscovery, endpoint_path, get_json, max_output_tokens,
+    BatchRequest, ModelDiscovery, endpoint_path, get_json, max_output_tokens, parse_batch_content,
     provider_error_message, read_capped, sort_dedup_models,
 };
 use crate::translate::prompt;
@@ -68,11 +68,7 @@ impl OpenAiEngine {
         let value: Value = serde_json::from_str(&text)
             .map_err(|_| Error::TranslationFailed("provider returned invalid JSON".into()))?;
         let content = extract_content(&value, self.key.as_ref())?;
-        prompt::parse_response(&content, request.blocks.len(), request.nonce).ok_or_else(|| {
-            Error::TranslationFailed(
-                "provider returned a malformed batch (missing, repeated or empty segment)".into(),
-            )
-        })
+        parse_batch_content(&content, request)
     }
 }
 
@@ -166,13 +162,18 @@ fn extract_content(value: &Value, key: Option<&SecretString>) -> Result<String> 
     let choice = value
         .get("choices")
         .and_then(|choices| choices.get(0))
-        .ok_or_else(|| Error::TranslationFailed("provider returned no choices".into()))?;
-    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
-        && matches!(reason, "content_filter" | "safety")
-    {
-        return Err(Error::TranslationRefused(format!(
-            "the provider's safety filter stopped the translation (finish_reason {reason})"
-        )));
+        .ok_or_else(|| Error::TranslationMalformed("provider returned no choices".into()))?;
+    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        if matches!(reason, "content_filter" | "safety") {
+            return Err(Error::TranslationRefused(format!(
+                "the provider's safety filter stopped the translation (finish_reason {reason})"
+            )));
+        }
+        if reason == "length" {
+            return Err(Error::TranslationMalformed(
+                "provider response was truncated at the token limit".into(),
+            ));
+        }
     }
     let message = choice.get("message");
     if let Some(refusal) = message
@@ -195,14 +196,14 @@ fn extract_content(value: &Value, key: Option<&SecretString>) -> Result<String> 
                 }
             }
             if out.trim().is_empty() {
-                Err(Error::TranslationFailed(
+                Err(Error::TranslationMalformed(
                     "provider returned an empty message".into(),
                 ))
             } else {
                 Ok(out)
             }
         }
-        _ => Err(Error::TranslationFailed(
+        _ => Err(Error::TranslationMalformed(
             "provider returned no message content".into(),
         )),
     }
@@ -242,7 +243,16 @@ mod tests {
         assert!(!error.to_string().contains("sk-1"), "{error}");
         assert!(extract_content(&json!({}), None).is_err());
         let value = json!({"choices":[{"message":{"content":"   "}}]});
-        assert!(extract_content(&value, None).is_err());
+        assert!(matches!(
+            extract_content(&value, None),
+            Err(Error::TranslationMalformed(_))
+        ));
+        let truncated =
+            json!({"choices":[{"finish_reason":"length","message":{"content":"partial"}}]});
+        assert!(matches!(
+            extract_content(&truncated, None),
+            Err(Error::TranslationMalformed(_))
+        ));
     }
 
     #[test]
