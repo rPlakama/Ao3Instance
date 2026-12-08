@@ -16,7 +16,23 @@ This is an unofficial project, not affiliated with or endorsed by the OTW.
 
 - **Offline library** — works are fetched on demand, cached in SQLite and
   readable without a network connection; uncached works show a clear miss card
-  instead of fetching silently.
+  instead of fetching silently. Author-embedded images are cached too, so
+  pictures survive offline and make it into the EPUB books.
+- **Image caching** — chapter images are usually third-party URLs, so an offline
+  copy used to lose them. Opening a work now fetches its images once (bounded,
+  one at a time, no AO3 cookies, public hosts only), stores them locally, serves
+  them from `/images/<hash>` for offline reading, and embeds them in EPUBs.
+  `AO3I_IMAGE_CACHE=off` disables the path; see
+  [docs/adr/0011-image-cache.md](docs/adr/0011-image-cache.md).
+- **EPUB library (opt-in)** — Preferences → **Library** turns cached works into
+  EPUB 3 books: turn on **Save cached works as epubs in `<path>`** and each
+  cached work is written as one EPUB per chapter at
+  `<path>/<work name>/<work name>-chapter-<n>.epub`. Metadata carries the title,
+  every author, language, summary, publication date, rating and tags; cached
+  author images are embedded in the chapter that uses them, and each book has a
+  randomly coloured generated cover. Export itself is local (no upstream
+  request, works offline). **Export cached works now** backfills works cached
+  before the setting was enabled.
 - **Reader** — AO3-shaped pages at `/works/<id>` and `/read/<id>`, chapter
   jump, Entire Work mode, per-chapter reading progress, and cached AO3 comment
   threads: one click fetches AO3's rendered comments for the work or chapter
@@ -113,7 +129,8 @@ This is an unofficial project, not affiliated with or endorsed by the OTW.
 - **Nix with flakes enabled.** The flake is the only supported build and run
   path and pins the Rust toolchain and native dependencies.
 - A writable data directory (defaults to `$XDG_CONFIG_HOME/ao3instance`).
-- Outbound HTTPS to `archiveofourown.org`.
+- Outbound HTTPS to `archiveofourown.org`, plus the image hosts referenced by
+  cached works (disable with `AO3I_IMAGE_CACHE=off`).
 - *Optional:* a host-provided FlareSolverr service on loopback for Cloudflare
   challenges. The app builds, runs and passes tests without it.
 - *Optional:* a translation engine — an inference API key or a local model
@@ -195,9 +212,13 @@ All settings are environment variables with the `AO3I_` prefix:
 | `AO3I_FLARESOLVERR_URL` | `http://127.0.0.1:8191` | solver origin (loopback-only by default) |
 | `AO3I_TRANSLATION` | `on` | `on` \| `off`: allow the Translation tab and provider egress |
 | `AO3I_TRANSLATION_ALLOW_REMOTE` | `false` | permit a local engine on a non-loopback host |
+| `AO3I_IMAGE_CACHE` | `on` | `on` \| `off`: cache author-embedded images for offline reading and EPUBs |
+| `AO3I_IMAGE_ALLOW_LOCAL` | `false` | allow loopback/private image hosts and non-standard ports (tests/dev only; weakens the SSRF guard) |
 
 See [docs/operator.md](docs/operator.md) for the complete table, including HTTP
-diagnostics and FlareSolverr limits.
+diagnostics and FlareSolverr limits. Display skins, translation preferences and
+the EPUB library folder are not environment variables: they live in the local
+`settings` table and are changed in Preferences.
 
 ## First use
 
@@ -217,6 +238,10 @@ diagnostics and FlareSolverr limits.
    (**Chapters**; the **Add Chapter** shortcut appears for works still in
    progress once writes are enabled) and, once writes are enabled, to a posted
    work's metadata editor (**Edit Work**). Every write appears in **Audit**.
+5. Optional: keep an offline book shelf from **Preferences → Library**. Turn on
+   **Save cached works as epubs in `<path>`**, choose the folder and save, then
+   **Export cached works now** to backfill works already cached. Chapters cached
+   after that are exported automatically.
 
 ## Limitations
 
@@ -287,6 +312,18 @@ diagnostics and FlareSolverr limits.
   Each save confirms locally and sends exactly one `PATCH /works/<id>`; the editor
   never touches chapter text. A timed-out edit is reported as unknown — the change
   may have landed — so check the work on AO3 before retrying.
+- The EPUB library is a local conversion, not AO3's official export: it writes one
+  small book per chapter. Author images are embedded only once the image cache
+  has fetched them (a bounded follow-up after you open the work, one request at
+  a time); a book exported before its images finish is re-exported with them.
+  Uncacheable images (unsupported format, dead host, SSRF-blocked host) are left
+  out of the EPUB and the reader keeps their original remote URL. A second work
+  whose title collides with an existing folder is placed in
+  `<work name> [<ao3 id>]` instead of overwriting the first; the setting is off
+  by default and export failures are logged on stderr without failing the
+  reader. A re-fetch replaces the cached work's books and removes chapters that
+  no longer exist, but a renamed work starts a new folder and leaves the old one
+  in place.
 
 ## Security and privacy
 
@@ -299,7 +336,13 @@ diagnostics and FlareSolverr limits.
   and never retried blindly. The audit log stores targets and outcomes, never
   payloads, cookies or passwords.
 - The local cache is for personal offline reading. Do not redistribute cached
-  work text.
+  work text or images.
+- Author images point at third-party hosts. When image caching is on (the
+  default), opening a work makes the server fetch those images once, without
+  AO3 cookies, from public hosts only (loopback/private addresses and unusual
+  ports are refused). This exposes the server's IP to those image hosts, exactly
+  as reading the work in a browser would expose the browser's IP.
+  `AO3I_IMAGE_CACHE=off` disables the path.
 - Only reachable loopback FlareSolverr instances are accepted unless
   `AO3I_FLARESOLVERR_ALLOW_REMOTE=true` is set deliberately. Never expose
   FlareSolverr itself to a network.

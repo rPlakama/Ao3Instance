@@ -12,6 +12,8 @@ mod comments;
 mod meta;
 mod nav;
 
+use std::collections::HashMap;
+
 use crate::ao3::comments::Comment;
 use crate::render::blurb::author_links;
 use crate::render::chrome::{PageContext, layout_with_class};
@@ -115,6 +117,8 @@ pub struct ReadContext<'a> {
     pub translation: Option<&'a TranslationView<'a>>,
     /// Chapter indexes rendered from cached translations (for `lang` attributes).
     pub translated_indexes: &'a [i64],
+    /// Cached image rewrites (`authored src → /images/<key>`) for rendered chapters.
+    pub images: &'a HashMap<String, String>,
 }
 
 pub fn read_page(
@@ -226,6 +230,7 @@ pub fn read_page(
                 resume,
                 index == 0,
                 translated_lang(ctx, translated),
+                ctx.images,
             ));
         }
     } else {
@@ -242,6 +247,7 @@ pub fn read_page(
                     resume,
                     true,
                     translated_lang(ctx, translated),
+                    ctx.images,
                 ));
             }
             None => body.push_str(
@@ -401,6 +407,7 @@ mod tests {
                 viewer_account: None,
                 translation: None,
                 translated_indexes: &[],
+                images: empty_images(),
             },
         );
         assert!(!html.contains("<iframe"), "chapters render inline: {html}");
@@ -476,6 +483,7 @@ mod tests {
                 viewer_account: None,
                 translation: None,
                 translated_indexes: &[],
+                images: empty_images(),
             },
         );
         assert!(
@@ -501,7 +509,7 @@ mod tests {
             notes_html: Some("<p>note</p>".into()),
             ao3_chapter_id: Some("78901".into()),
         };
-        let doc = chapter_document("Work <One>", &chapter, "default", None);
+        let doc = chapter_document("Work <One>", &chapter, "default", None, empty_images());
         assert!(doc.contains("Work &lt;One&gt;"));
         assert!(!doc.contains("<h3 class=\"chapter-title\""));
         assert!(doc.contains("<p>body</p>"));
@@ -512,15 +520,15 @@ mod tests {
         for skin in [
             "auto", "reversi", "snow", "frost", "cloud", "sepia", "midnight",
         ] {
-            let themed = chapter_document("w", &chapter, skin, None);
+            let themed = chapter_document("w", &chapter, skin, None, empty_images());
             assert!(
                 themed.contains(&format!("data-skin=\"{skin}\"")),
                 "skin {skin}: {themed}"
             );
         }
         assert_eq!(
-            chapter_document("w", &chapter, "neon", None),
-            chapter_document("w", &chapter, "default", None),
+            chapter_document("w", &chapter, "neon", None, empty_images()),
+            chapter_document("w", &chapter, "default", None, empty_images()),
             "unknown skins fall back to the light document"
         );
     }
@@ -547,7 +555,14 @@ mod tests {
             viewer_account: None,
             translation: None,
             translated_indexes: &[],
+            images: empty_images(),
         }
+    }
+
+    fn empty_images() -> &'static HashMap<String, String> {
+        static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        &EMPTY
     }
 
     #[test]

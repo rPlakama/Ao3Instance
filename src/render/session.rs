@@ -12,14 +12,15 @@ use super::escape;
 pub enum PreferencesTab {
     Session,
     Appearance,
+    Library,
     Translation,
 }
 
-/// Tab strip shared by `/session` and `/session/translation`.
+/// Tab strip shared by `/session`, `/session/library` and `/session/translation`.
 ///
 /// The appearance form lives on `/session#appearance`, so its tab is an anchor
-/// rather than a separate page; the translation tab is a real page with its own
-/// settings.
+/// rather than a separate page; the library and translation tabs are real pages
+/// with their own settings.
 pub fn preferences_tabs(active: PreferencesTab) -> String {
     let entry = |tab: PreferencesTab, label: &str, href: &str| {
         if tab == active {
@@ -29,13 +30,14 @@ pub fn preferences_tabs(active: PreferencesTab) -> String {
         }
     };
     format!(
-        "<ul class=\"navigation actions preferences-tabs\" role=\"navigation\">{}{}{}</ul>",
+        "<ul class=\"navigation actions preferences-tabs\" role=\"navigation\">{}{}{}{}</ul>",
         entry(PreferencesTab::Session, "Session", "/session"),
         entry(
             PreferencesTab::Appearance,
             "Appearance",
             "/session#appearance"
         ),
+        entry(PreferencesTab::Library, "Library", "/session/library"),
         entry(
             PreferencesTab::Translation,
             "Translation",

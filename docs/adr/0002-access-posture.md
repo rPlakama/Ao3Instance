@@ -3,7 +3,13 @@
 - **Status:** Accepted (2026-11-22)
 - **Date:** 2026-11-22
 - **Supersedes:** `docs/init-audit.md` §2 D2 (upstream access) and the "crawl" half of D7
-- **Related:** ADR-0004, `docs/ao3-internals.md` §6, `docs/write-api.md` §8
+- **Related:** ADR-0004, ADR-0011, `docs/ao3-internals.md` §6, `docs/write-api.md` §8
+
+> **Amended (2026-12-08).** Author-embedded images of a work the user caches are
+> fetched as a bounded follow-up after the reader response, so offline copies and
+> EPUBs keep their pictures. It remains user-initiated (no other work is touched,
+> nothing is scheduled) and is serialized/spaced like every other request; see
+> [ADR-0011](0011-image-cache.md). `AO3I_IMAGE_CACHE=off` removes the path.
 
 ## Context
 

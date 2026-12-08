@@ -7,7 +7,9 @@ This page is for whoever runs it.
 
 - Nix (flakes enabled). There is no other supported build path.
 - A writable data directory (defaults to `$XDG_CONFIG_HOME/ao3instance`).
-- Outbound HTTPS to archiveofourown.org (and to the sandbox if `AO3I_BASE_URL` is set).
+- Outbound HTTPS to archiveofourown.org (and to the sandbox if `AO3I_BASE_URL` is set),
+  plus HTTPS to the third-party image hosts referenced by cached works unless
+  `AO3I_IMAGE_CACHE=off`.
 - *Optional:* a host-provided FlareSolverr service for edge challenges. It is
   **not** a build dependency: the app works, builds and tests with it absent.
 - *Optional:* a translation engine — an inference API key, or a local service
@@ -48,9 +50,14 @@ and must not be exposed to the open internet as-is.
 | `AO3I_FLARESOLVERR_MAX_TIMEOUT_MS` | `60000` | challenge-solving budget, `5000..=180000` |
 | `AO3I_TRANSLATION` | `on` | `on` \| `off`: allow the Translation preferences and any provider egress |
 | `AO3I_TRANSLATION_ALLOW_REMOTE` | `false` | permit a local engine on a non-loopback host (container/bridge) and plaintext HTTP to a private remote |
+| `AO3I_IMAGE_CACHE` | `on` | `on` \| `off`: cache author-embedded images for offline reading and EPUBs |
+| `AO3I_IMAGE_ALLOW_LOCAL` | `false` | allow loopback/private image hosts and non-standard ports; tests/dev only, weakens the SSRF guard |
 
 `AO3I_KEY_FILE` and `AO3I_DATA_DIR` cannot be set from a `.env` for security
-reasons; the app reads environment variables only.
+reasons; the app reads environment variables only. The display skin, translation
+preferences and EPUB library folder are stored in the local `settings` table and
+changed in the web UI, not in the environment. The image cache has an operator
+on/off switch (`AO3I_IMAGE_CACHE`) but no per-user preferences.
 
 ## Host-provided FlareSolverr
 
@@ -141,6 +148,96 @@ Rules and limits:
 - Cached translations are cleared from the preferences page; the run ledger keeps
   the last 200 attempts (blocks, characters, latency, outcome, redacted error).
 
+## EPUB library (opt-in)
+
+Preferences → **Library** (`/session/library`) holds the switch **Save cached
+works as epubs in `<path>`**. It is off by default and the path must be
+absolute; leave it empty to use `<data_dir>/library`. The choice is stored in
+the `settings` table and survives restarts.
+
+Every cached work with the switch on is written as **one EPUB 3 per chapter**:
+
+```text
+<path>/<work name>/<work name>-chapter-<n>.epub
+```
+
+- `<work name>` is the AO3 title with path-unsafe characters (`/ \ : * ? " < > |`
+  and control characters) replaced by `-`. A title that leaves nothing usable
+  falls back to `work-<ao3 id>`.
+- Each book carries the work metadata in its OPF: title (work plus chapter
+  heading), every `dc:creator`, `dc:language` (AO3's declared language mapped to
+  BCP-47), summary, publication date, AO3 source URL, and the rating and tags as
+  `dc:subject`. The title page repeats the human-readable version.
+- Each book contains that chapter's sanitized text and notes, a title page, the
+  cached author images used by that chapter (see [Image caching](#image-caching)),
+  and a generated cover image with random colours per export.
+- Export runs automatically when a work is cached or refreshed, and is
+  best-effort: a full disk or unwritable folder is logged to stderr and never
+  makes the reader fail. **Export cached works now** writes every cached work,
+  which is how books cached before the switch was enabled are backfilled.
+- The export itself is local: it never fetches page HTML from AO3. Images are
+  embedded only once the image cache holds them; before that the book is exported
+  without them and re-exported automatically when the bounded image follow-up
+  finishes. Images the cache cannot fetch (dead host, unsupported format,
+  SSRF-blocked host) are left out of the EPUB — the format requires resources
+  inside the container, so a remote reference would be invalid. Links and
+  formatting are kept.
+- A second work whose title collides with an existing folder is written to
+  `<work name> [<ao3 id>]` instead of sharing (and potentially pruning) the
+  first work's books. Renaming a work upstream starts a new folder; the old one
+  is not deleted automatically.
+- Under the NixOS module the service user owns `<data_dir>`, so the default
+  library folder is writable. If you point the setting at another directory,
+  make sure the `ao3instance` user can create and write it.
+
+## Image caching
+
+AO3 does not host work images: chapters embed `<img>` URLs pointing at arbitrary
+third-party hosts (image CDNs, personal sites, ...). The reader's browser used
+to load them directly, which meant an offline copy lost every picture. With
+image caching on (the default), AO3Instance caches those images in SQLite
+(`images` table, keyed by `sha256` of the normalized URL).
+
+When it happens: right after a work is cached or refreshed, and when an
+already-cached work is opened (so works cached before this feature existed, or
+whose earlier image job failed, get a retry), a bounded follow-up job runs
+**after** the reader response. It collects the image URLs of that work's cached
+chapters and notes, fetches only the missing ones, and then re-exports the
+work's EPUB books so they pick up the images. Opening a work is never blocked on
+an image host. Nothing else is prefetched; no other page's images are fetched.
+
+Safety and politeness:
+
+- one image request at a time, serialized with the same client-side spacing
+  (`AO3I_MIN_SPACING_MS`) as AO3 requests;
+- only `http`/`https`, only ports 80/443 for remote hosts, no userinfo;
+- the host is resolved first and every address must be public (loopback,
+  private, link-local, CGNAT, documentation and reserved ranges are refused),
+  then the connection is pinned to that address (SSRF/rebinding guard);
+- redirects are followed manually (max 3) and every hop is re-validated;
+- a separate HTTP client with **no cookie jar and no AO3 session**; image hosts
+  never see AO3 cookies or CSRF tokens (the request carries the honest
+  `AO3I_USER_AGENT` and the AO3 work URL as `Referer`, like a browser);
+- responses are capped at 8 MiB and must sniff as PNG, JPEG, GIF or WebP; HTML
+  error pages and SVG are never cached;
+- at most 50 images / 32 MiB per work per run;
+- `AO3I_IMAGE_CACHE=off` is the kill switch: no image request is made, the
+  reader keeps remote image URLs, and EPUBs are exported without author images.
+- `AO3I_IMAGE_ALLOW_LOCAL=1` is a test/development escape hatch that permits
+  loopback/private hosts and non-standard ports. Never enable it on a shared or
+  exposed instance.
+
+The cached bytes are served at `/images/<sha256>` with the sniffed
+`Content-Type`, `X-Content-Type-Options: nosniff`, an immutable cache header and
+`Content-Security-Policy: default-src 'none'`. EPUB books embed the bytes as
+local resources and list them in the OPF manifest. A reader page that was
+already rendered before its images finished keeps the remote URLs until the page
+is reloaded. Storage grows with the number of pictures you cache; the Library
+page shows the image count and total size.
+Images are fetched once per URL and not revalidated; a changed picture at the
+same URL stays stale until the row is deleted (the cache is a local reading
+copy, not a mirror).
+
 ## Pages
 
 `/` AO3-shaped home (favorites, cached news, continue reading, open-work box; 30-min cached) ·
@@ -190,11 +287,15 @@ page rows) ·
 `POST /write/bookmark/edit/preview` local validation + confirmation (no upstream write) ·
 `POST /write/bookmark/edit` the one bookmark-update request ·
 `POST /write/bookmark/delete` the one bookmark-delete request ·
+`/images/<sha256>` cached author image bytes (served locally to the reader and
+embedded in EPUBs; not meant to be browsed) ·
 `/read/<id>` reader (chapter jump, Entire Work; `?show_comments=1` shows the cached comment
 thread with Reply on every comment and Edit/Delete on your own when writes are enabled; the
 Comments action (when nothing is cached) or the "Refresh comments" button under a cached
 thread POSTs to `/read/<id>/comments`, which fetches it once from AO3) ·
 `/session` AO3 login/import (logout is local-only) ·
+`/session/library` the Library preferences tab ("Save cached works as epubs in
+`<path>`", export cached works now) ·
 `/works/search` AO3 Work Search (30-min cached, `?refresh=1` to force refresh, `?local=1` searches cached works) ·
 `/tags/search` live AO3 tag search (30-min cached, offline fallback) ·
 `/tags/<tag>/works` live AO3 tag page (30-min cached, offline fallback) ·
@@ -271,8 +372,9 @@ the service environment carries `AO3I_WRITE_ENABLED=true`.
 
 | path | contents |
 | --- | --- |
-| `ao3i.db` | caches, chapters, progress, session ciphertext, write ledger, subscriptions |
+| `ao3i.db` | caches, chapters, cached images, progress, session ciphertext, write ledger, subscriptions |
 | `key` | 32-byte AES key, mode 0600, created once |
+| `library/` | default EPUB library root; created when you save a library folder or on the first export (a custom absolute folder may be used instead) |
 | `key` sibling files | none |
 
 Backup: copy the data directory while the server is stopped. **The database alone

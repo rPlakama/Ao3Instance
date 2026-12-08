@@ -857,3 +857,88 @@ declares for the work, with a selectable target and two engine families
   consent, validation and the operator switch; wiring test updated.
 - [x] **6.8 Docs** — ADR-0009, translation-options, operator guide, README,
   security standards.
+
+---
+
+## Phase 7: EPUB library from cached works (2026-12-07)
+
+Owner request: the instance should create EPUBs from the works it caches,
+separated by chapter; Preferences should offer the setting **Save cached works
+as epubs in `<path>`** with the tree `libraryroot → work name →
+work-chapter-n.epub`; metadata should follow the author and the rest of the work
+header; the book cover should be random colours. Design rationale lives in
+`docs/adr/0010-epub-library.md`.
+
+- [x] **7.1 Preference tab** — `/session/library` with the shared Session /
+  Appearance / Library / Translation strip, the exact "Save cached works as
+  epubs in `<path>`" form, an absolute-path validator, the default
+  `<data_dir>/library`, and **Export cached works now**. Keys
+  `library.epub_enabled` / `library.epub_root` in `settings`; off by default.
+- [x] **7.2 Packager** — `src/epub/` (`zip`, `checksum`, `cover`, `package`,
+  `mod`) writes EPUB 3 in-house with no new crates: stored ZIP with `mimetype`
+  first, OPF 3 metadata (title, every creator, BCP-47 language, summary, date,
+  source, rating/tags, `dcterms:modified`), nav, title page, chapter XHTML,
+  notes, stylesheet, random-colour indexed PNG cover.
+- [x] **7.3 Export tree** — `<root>/<work name>/<work name>-chapter-<n>.epub`;
+  work names are sanitized to a single safe path component; atomic writes;
+  stale chapter files removed on re-export.
+- [x] **7.4 Hooks** — after a work is cached or refreshed (direct, solver and
+  chapter-edit refresh paths) when the switch is on; explicit backfill for
+  works cached before enabling. Failures are logged and never fail the read.
+- [x] **7.5 Tests** — unit tests for naming, ZIP/CRC/PNG, XHTML conversion,
+  metadata and export/stale behaviour, preference round-trip;
+  `tests/epub_library.rs` for the form, automatic per-chapter books, chapter
+  separation, metadata, cover, export-now backfill, off-by-default and path
+  rejection; wiring test still green. Manually checked with `epubcheck` 5.3.0
+  (0 fatals / 0 errors / 0 warnings), `unzip -t`, Python XML parsing and a PNG
+  chunk/scanline check.
+- [x] **7.6 Docs** — ADR-0010, README feature/first-use/limitations, operator
+  guide section + pages + data table, security threat T12 and checklist.
+
+---
+
+## Phase 8: Author-embedded image caching (2026-12-08)
+
+Owner request: chapter images should be supported, backed by an image cache,
+the EPUBs should not lose them. Design rationale lives in
+`docs/adr/0011-image-cache.md`; the EPUB decision (ADR-0010) is amended to embed
+cached images.
+
+- [x] **8.1 Storage** — `migrations/0016_images.sql` and `src/store/images.rs`:
+  one row per normalized image URL (`sha256(url)` key, sniffed media type, bytes,
+  size, fetch time), insert-once; count/size helpers for the Library page.
+- [x] **8.2 Fetcher** — `src/images.rs`: `<img src>` extraction and normalization
+  (absolute, protocol-relative, root-relative; data:/credentials skipped),
+  sha256 keys, magic-byte sniffing for PNG/JPEG/GIF/WebP, and a conservative
+  HTTP fetcher (public hosts only, ports 80/443, DNS pinned, manual validated
+  redirects, no cookie jar, honest UA + AO3 referer, 8 MiB streaming cap).
+- [x] **8.3 Follow-up job** — `src/server/images.rs`: after a work is cached or
+  refreshed, a serialized background job fetches only missing images (50 per
+  work / 32 MiB caps, spacing between requests), then re-exports the work's
+  EPUBs; the reader response is never blocked. `AO3I_IMAGE_CACHE` kill switch,
+  `AO3I_IMAGE_ALLOW_LOCAL` test escape hatch.
+- [x] **8.4 Reader** — cached images are rewritten to `/images/<sha256>` by the
+  sanitizer; the route serves exact bytes with the sniffed type, nosniff,
+  immutable caching and a lockdown CSP; the chapter iframe CSP allows `'self'`.
+  Uncached images keep their remote URL.
+- [x] **8.5 EPUB** — `EmbeddedImage` map threaded into `export_work`; the packager
+  rewrites cached `<img>` tags, adds files to the ZIP and OPF manifest, and drops
+  uncached images so books stay self-contained. `Export cached works now` also
+  queues image backfill and re-exports.
+- [x] **8.6 Tests** — unit tests for extraction/normalization/sniffing/address
+  policy/store round-trip/package embedding; `tests/images_cache.rs` covers
+  caching, no-cookie fetch, local reader route, EPUB embedding, 404s, offline
+  serving and the kill switch; `tests/epub_library.rs` and the full suite stay
+  green.
+- [x] **8.7 Docs** — ADR-0011, ADR-0010/ADR-0002 amendments, README, operator
+  guide, security T5/T13 + checklist, PLAN.
+
+**Phase 8 verification (final):** `cargo fmt --check`, `cargo clippy
+--all-targets -- -D warnings` and the full `cargo test` suite are green (284
+unit tests plus every integration target, including `tests/images_cache.rs`);
+`nix build .#default` produced
+`/nix/store/yiixyfhaqh9s45pr499ps60c6j6xn7cv-ao3instance-0.1.8`. Manual
+end-to-end with a mock AO3 work that embeds an image: the image was fetched once
+without a cookie header, served from `/images/<sha256>`, embedded as
+`OEBPS/images/<sha256>.png` with an OPF manifest item, and epubcheck 5.3.0
+reports 0 fatals / 0 errors / 0 warnings.

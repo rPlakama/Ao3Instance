@@ -7,6 +7,7 @@
 mod access;
 mod comments;
 mod errors;
+mod images;
 mod lists;
 mod page_cache;
 mod session;
@@ -68,6 +69,19 @@ pub struct StoredChapter {
     /// AO3 chapter record id, when the work page carried it. Required to fetch
     /// that chapter's comment thread (`works/:id/chapters/:chapter_id`).
     pub ao3_chapter_id: Option<String>,
+}
+
+/// One cached author-embedded image, addressed by `sha256(normalized URL)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedImage {
+    pub key: String,
+    /// Normalized absolute URL the bytes came from (diagnostics only).
+    pub url: String,
+    /// Sniffed media type (`image/png`, `image/jpeg`, `image/gif`, `image/webp`).
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    pub byte_len: i64,
+    pub fetched_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

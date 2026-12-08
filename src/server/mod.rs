@@ -10,6 +10,8 @@
 mod cache;
 mod diag;
 mod error;
+mod images;
+mod library;
 mod lists;
 mod reads;
 mod session;
@@ -70,6 +72,20 @@ impl SessionSnapshot {
 
 pub struct AppState {
     pub store: Store,
+    /// Data directory from the startup configuration (default library root).
+    pub data_dir: std::path::PathBuf,
+    /// Upstream origin, used to resolve AO3-relative image URLs and referers.
+    pub base_url: String,
+    /// EPUB library preference, loaded once and updated by the preferences form.
+    pub epub: tokio::sync::RwLock<crate::epub::Preferences>,
+    /// Operator switch for author-embedded image caching (`AO3I_IMAGE_CACHE`).
+    pub image_cache_enabled: bool,
+    /// Conservative HTTP fetcher for third-party image hosts (no cookie jar).
+    pub image_fetcher: crate::images::Fetcher,
+    /// Floor between image requests, matching the AO3 request spacing.
+    pub image_spacing: std::time::Duration,
+    /// Serializes image cache jobs: one image request at a time.
+    pub image_jobs: tokio::sync::Mutex<()>,
     pub session: Mutex<AccountSession>,
     /// Lock-free read snapshot of session chrome state so offline page renders
     /// never block behind slow upstream or FlareSolverr I/O.
@@ -205,8 +221,17 @@ pub async fn router(config: &Config, store: Store) -> Result<Router> {
     // Loaded before the store moves into the state; invalid saved values fall
     // back to defaults instead of blocking startup.
     let saved_translation = Arc::new(TranslationConfig::load(&store, &key).await);
+    let saved_epub = crate::epub::Preferences::load(&store, &config.data_dir).await;
+    let image_fetcher = crate::images::Fetcher::new(config.image_allow_local, &config.user_agent);
     let state = Arc::new(AppState {
         store,
+        data_dir: config.data_dir.clone(),
+        base_url: config.base_url.clone(),
+        epub: tokio::sync::RwLock::new(saved_epub),
+        image_cache_enabled: config.image_cache_enabled,
+        image_fetcher,
+        image_spacing: config.min_request_spacing,
+        image_jobs: tokio::sync::Mutex::new(()),
         session: Mutex::new(session),
         session_snapshot: tokio::sync::RwLock::new(initial_snapshot),
         key,
@@ -253,6 +278,7 @@ pub async fn router(config: &Config, store: Store) -> Result<Router> {
         .route("/read/{id}", get(reads::read_work))
         .route("/read/{id}/comments", post(reads::load_comments))
         .route("/read/{id}/chapter/{idx}", get(reads::read_chapter))
+        .route("/images/{key}", get(images::serve))
         .route("/search", get(reads::search).post(reads::search_post))
         .route("/progress", post(reads::save_progress))
         .route("/progress/auto", post(reads::auto_progress))
@@ -263,6 +289,8 @@ pub async fn router(config: &Config, store: Store) -> Result<Router> {
         .route("/session/probe", post(session::session_probe))
         .route("/session/adult", post(session::session_adult))
         .route("/session/logout", post(session::session_logout))
+        .route("/session/library", get(library::prefs).post(library::save))
+        .route("/session/library/export", post(library::export_all))
         .route("/users/logout/confirm", get(session::logout_confirm))
         .route("/works/new", get(writes::compose))
         .route("/write/work/preview", post(writes::write_work_preview))

@@ -1,7 +1,9 @@
 //! Inline chapter block rendering and standalone sanitized chapter document.
 
+use std::collections::HashMap;
+
 use crate::consts::is_builtin_skin;
-use crate::render::{escape, sanitize};
+use crate::render::{escape, sanitize_with_images};
 use crate::store::StoredChapter;
 
 /// Renders one `ammonia`-sanitized chapter directly inline inside `#chapters`
@@ -19,6 +21,7 @@ pub(super) fn render_chapter_inline(
     resume_pct: Option<f64>,
     is_first_rendered: bool,
     translation_lang: Option<&str>,
+    images: &HashMap<String, String>,
 ) -> String {
     let resume_exact = resume_pct
         .filter(|pct| pct.is_finite())
@@ -74,7 +77,7 @@ pub(super) fn render_chapter_inline(
     out.push_str(&format!(
         "<div class=\"userstuff module\" role=\"article\">\
          <h3 class=\"landmark heading\"{work_anchor}>{landmark}</h3>{}</div>",
-        sanitize(&chapter.body_html)
+        sanitize_with_images(&chapter.body_html, images)
     ));
     if let Some(notes) = &chapter.notes_html
         && !notes.trim().is_empty()
@@ -84,7 +87,7 @@ pub(super) fn render_chapter_inline(
              <div class=\"end notes module\" id=\"chapter_{idx}_endnotes\">\
              <h3 class=\"heading\">Notes:</h3>\
              <blockquote class=\"userstuff\">{}</blockquote></div></div>",
-            sanitize(notes),
+            sanitize_with_images(notes, images),
             idx = chapter.idx,
         ));
     }
@@ -98,6 +101,7 @@ pub fn chapter_document(
     chapter: &StoredChapter,
     skin: &str,
     translation_lang: Option<&str>,
+    images: &HashMap<String, String>,
 ) -> String {
     let skin = if is_builtin_skin(skin) {
         skin
@@ -111,7 +115,7 @@ pub fn chapter_document(
         ));
     }
     body.push_str("<div class=\"userstuff\">");
-    body.push_str(&sanitize(&chapter.body_html));
+    body.push_str(&sanitize_with_images(&chapter.body_html, images));
     body.push_str("</div>");
     if let Some(notes) = &chapter.notes_html
         && !notes.trim().is_empty()
@@ -119,7 +123,7 @@ pub fn chapter_document(
         body.push_str(&format!(
             "<hr class=\"notes-sep\"><div class=\"notes\"><h3>Chapter notes</h3>\
              <blockquote class=\"userstuff\">{}</blockquote></div>",
-            sanitize(notes)
+            sanitize_with_images(notes, images)
         ));
     }
     let lang_code = translation_lang.unwrap_or("en");

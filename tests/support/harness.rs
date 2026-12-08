@@ -25,6 +25,8 @@ pub fn config_for(dir: &Path, base: &str, writes: bool) -> Config {
         ),
         ("AO3I_MIN_SPACING_MS", "0".to_string()),
         ("AO3I_FLARESOLVERR", "off".to_string()),
+        // Mock AO3/image servers are loopback and on ephemeral ports.
+        ("AO3I_IMAGE_ALLOW_LOCAL", "1".to_string()),
     ];
     if writes {
         pairs.push(("AO3I_WRITE_ENABLED", "true".to_string()));

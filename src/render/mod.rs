@@ -9,7 +9,8 @@
 //! live in `chrome`. `escape` and `sanitize` stay here because every renderer
 //! needs them.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use crate::ao3::parse::{SpaceMode, percent_encode};
 
@@ -51,6 +52,7 @@ mod fandoms;
 mod history;
 mod home;
 mod icons;
+mod library;
 mod lists;
 mod my_works;
 mod not_cached;
@@ -76,6 +78,7 @@ pub use edit_work::{confirm_edit_page, edit_work_page};
 pub use fandoms::{fandoms_page, live_media_page, live_medium_fandoms_page};
 pub use history::history_page;
 pub use home::home_page;
+pub use library::library_page;
 pub use lists::{
     bookmarks_page, live_bookmarks_page, live_readings_page, live_subscriptions_page, reading_page,
     subscriptions_page,
@@ -127,12 +130,54 @@ pub fn escape(text: &str) -> String {
 
 /// Sanitizes AO3-authored HTML for the reader iframe.
 pub fn sanitize(html: &str) -> String {
+    sanitize_with_policy(html, false, None)
+}
+
+/// Sanitizes reader HTML and points cached images at local URLs.
+///
+/// `images` maps the authored `src` value to the URL the browser should load
+/// instead (for example `/images/<sha256>`). Images not in the map keep their
+/// remote URL, which is the pre-cache behaviour.
+pub(crate) fn sanitize_with_images(html: &str, images: &HashMap<String, String>) -> String {
+    sanitize_with_policy(html, false, Some(images))
+}
+
+/// EPUB sanitizer that rewrites cached `<img src>` values to relative package
+/// paths (`images/<file>`). Unmapped images keep their remote URL and the
+/// packager drops them afterwards, so an EPUB never references a remote image.
+pub(crate) fn sanitize_for_epub_with_images(
+    html: &str,
+    images: &HashMap<String, String>,
+) -> String {
+    sanitize_with_policy(html, true, Some(images))
+}
+
+fn sanitize_with_policy(
+    html: &str,
+    strip_media: bool,
+    image_rewrites: Option<&HashMap<String, String>>,
+) -> String {
     let schemes: HashSet<&'static str> = HashSet::from(["http", "https"]);
-    ammonia::Builder::default()
+    let mut builder = ammonia::Builder::default();
+    builder
         .link_rel(Some("noopener noreferrer"))
-        .url_schemes(schemes)
-        .clean(html)
-        .to_string()
+        .url_schemes(schemes);
+    if strip_media {
+        builder.rm_tags(["picture", "source"]);
+    }
+    if let Some(rewrites) = image_rewrites {
+        let rewrites = rewrites.clone();
+        builder.attribute_filter(move |element, attribute, value| {
+            if element == "img" && attribute == "src" {
+                return match rewrites.get(value) {
+                    Some(replacement) => Some(Cow::Owned(replacement.clone())),
+                    None => Some(Cow::Borrowed(value)),
+                };
+            }
+            Some(Cow::Borrowed(value))
+        });
+    }
+    builder.clean(html).to_string()
 }
 
 #[cfg(test)]

@@ -104,6 +104,19 @@ pub const TRANSLATION_PROBE_TEXT: &str =
 /// Small Chinese sample used by "Save & test translation" when the target is English.
 pub const TRANSLATION_PROBE_TEXT_ZH: &str = "月光洒在寂静的城市上，河水载着微光流向大海。";
 
+/// Author-embedded image cache: one request at a time, bounded size and count.
+/// The image hosts are third parties, so cap what a single work can pull.
+pub const IMAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Hard cap for one image; larger responses are rejected unread past this.
+pub const IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Images cached per work, and their total bytes, per caching run.
+pub const IMAGE_MAX_PER_WORK: usize = 50;
+pub const IMAGE_MAX_TOTAL_BYTES_PER_WORK: usize = 32 * 1024 * 1024;
+/// Redirect hops followed while fetching an image (each hop re-validated).
+pub const IMAGE_REDIRECT_LIMIT: usize = 3;
+/// Longer URLs are not image references we care about.
+pub const IMAGE_MAX_URL_CHARS: usize = 2_048;
+
 /// Freshness window for cached live AO3 pages (search, tags, account lists,
 /// fandoms, home, public skins): 30 minutes.
 pub const PAGE_CACHE_TTL_SECS: i64 = 30 * 60;

@@ -32,8 +32,9 @@ pub(super) use search::{search, search_post};
 
 /// CSP for the chapter iframe: no scripts, no forms, inline styles only, images
 /// from https only. Author content never runs in the app's origin.
-const CHAPTER_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; \
-     font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+const CHAPTER_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; \
+     img-src 'self' https: data:; font-src data:; base-uri 'none'; form-action 'none'; \
+     frame-ancestors 'self'";
 
 #[derive(Deserialize)]
 pub(super) struct HomeQuery {
@@ -80,6 +81,9 @@ pub(super) async fn open_work(
     let existing = state.store.get_work(&id).await?;
     // Cache first: re-opening a cached work is an offline read, not a fetch.
     if form.refresh.is_none() && existing.is_some() {
+        // Backfill images for works cached before image caching existed (or
+        // whose earlier image job failed): the job only fetches what is missing.
+        super::images::schedule_work(&state, &id);
         return Ok(Redirect::to(&format!("/read/{id}")));
     }
     let html = fetch_work_html(&state, &id).await?;
@@ -99,6 +103,7 @@ pub(super) async fn open_and_read(
     };
     let existing = state.store.get_work(&id).await?;
     if existing.is_some() {
+        super::images::schedule_work(&state, &id);
         return Ok(Redirect::to(&format!("/read/{id}")));
     }
     let html = fetch_work_html(&state, &id).await?;
@@ -112,7 +117,7 @@ pub(super) async fn open_and_read(
 /// Shared by the direct `/open` path and the solver fallback so both cache the
 /// same way.
 pub(super) async fn cache_work_html(
-    state: &AppState,
+    state: &std::sync::Arc<AppState>,
     id: &str,
     html: String,
     existing: Option<crate::store::StoredWork>,
@@ -146,7 +151,7 @@ pub(super) async fn cache_work_html(
         );
     }
     let content_hash = sha256_hex(html.as_bytes());
-    match existing {
+    let destination = match existing {
         Some(work) if work.content_hash == content_hash => {
             let cached_chapters = state.store.get_chapters(id).await?.len();
             let expected_chapter_count = page.chapter_count.max(page.chapters.len());
@@ -155,21 +160,25 @@ pub(super) async fn cache_work_html(
             {
                 // Same bytes upstream: record the check, do not rewrite the cache.
                 state.store.touch_checked(id).await?;
-                Ok(Redirect::to(&format!("/read/{id}?checked=1")))
-            } else {
-                state.store.upsert_work(&page, &content_hash).await?;
-                Ok(Redirect::to(&format!("/read/{id}?updated=1")))
+                return Ok(Redirect::to(&format!("/read/{id}?checked=1")));
             }
+            state.store.upsert_work(&page, &content_hash).await?;
+            format!("/read/{id}?updated=1")
         }
         Some(_) => {
             state.store.upsert_work(&page, &content_hash).await?;
-            Ok(Redirect::to(&format!("/read/{id}?updated=1")))
+            format!("/read/{id}?updated=1")
         }
         None => {
             state.store.upsert_work(&page, &content_hash).await?;
-            Ok(Redirect::to(&format!("/read/{id}")))
+            format!("/read/{id}")
         }
-    }
+    };
+    // The work is cached; mirror it into the EPUB library when enabled and
+    // schedule the bounded image follow-up for this work.
+    super::library::export_cached_work(state, id).await;
+    super::images::schedule_work(state, id);
+    Ok(Redirect::to(&destination))
 }
 
 pub(super) async fn fetch_work_html(state: &AppState, id: &str) -> Handled<String> {
@@ -249,12 +258,14 @@ pub(super) async fn fetch_page_html(
 /// state. Best-effort by design: the write already succeeded upstream, so the
 /// caller only logs a refresh failure (the cached copy stays readable and
 /// `Refresh from AO3` is available in the reader).
-pub(super) async fn refresh_cached_work(state: &AppState, id: &str) -> Handled<()> {
+pub(super) async fn refresh_cached_work(state: &std::sync::Arc<AppState>, id: &str) -> Handled<()> {
     let html = fetch_work_html(state, id).await?;
     let mut page = parse_work_page(&html).map_err(AppError::from)?;
     page.ao3_id = id.to_string();
     let content_hash = sha256_hex(html.as_bytes());
     state.store.upsert_work(&page, &content_hash).await?;
+    super::library::export_cached_work(state, id).await;
+    super::images::schedule_work(state, id);
     Ok(())
 }
 
@@ -651,6 +662,7 @@ pub(super) async fn read_work(
             cached_at,
             active_job: active_job.as_ref(),
         });
+    let image_map = super::images::reader_map(&state, &rendered_chapters).await?;
     let page = super::page_context(
         &state,
         &format!("{} — AO3Instance", work.title),
@@ -682,6 +694,7 @@ pub(super) async fn read_work(
             viewer_account: (!snap.account.is_empty()).then_some(snap.account.as_str()),
             translation: translation_view.as_ref(),
             translated_indexes: &translated_indexes,
+            images: &image_map,
         },
     )))
 }
@@ -749,11 +762,13 @@ pub(super) async fn read_chapter(
             }
         }
     }
+    let image_map = super::images::reader_map(&state, std::slice::from_ref(&chapter_owned)).await?;
     let mut response = Html(render::chapter_document(
         &work.title,
         &chapter_owned,
         skin,
         translated_lang,
+        &image_map,
     ))
     .into_response();
     let headers = response.headers_mut();

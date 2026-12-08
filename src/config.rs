@@ -39,6 +39,13 @@ pub struct Config {
     pub http_log_retention: i64,
     /// Master permission for on-demand translation (egress to a provider).
     pub translation_enabled: bool,
+    /// Master permission for caching author-embedded images (egress to the
+    /// image hosts referenced by chapter HTML).
+    pub image_cache_enabled: bool,
+    /// Permit image URLs on loopback/private hosts and non-standard ports.
+    /// Test/development escape hatch; it weakens the image fetcher's SSRF
+    /// guard and must stay off in any shared deployment.
+    pub image_allow_local: bool,
     /// Permit a local translation service on a non-loopback host, and plaintext
     /// HTTP for a remote endpoint.
     pub translation_allow_remote: bool,
@@ -117,6 +124,8 @@ impl Config {
         let mut http_log_retention = consts::HTTP_ERROR_LOG_RETENTION;
         let mut translation_enabled = true;
         let mut translation_allow_remote = false;
+        let mut image_cache_enabled = true;
+        let mut image_allow_local = false;
         let mut solver_mode = SolverMode::Auto;
         let mut solver_url = consts::FLARESOLVERR_DEFAULT_URL.to_string();
         let mut solver_allow_remote = false;
@@ -239,6 +248,20 @@ impl Config {
                 "TRANSLATION_ALLOW_REMOTE" => {
                     translation_allow_remote = parse_bool("AO3I_TRANSLATION_ALLOW_REMOTE", &value)?;
                 }
+                "IMAGE_CACHE" => {
+                    image_cache_enabled = match value.trim().to_ascii_lowercase().as_str() {
+                        "on" | "auto" | "" => true,
+                        "off" => false,
+                        other => {
+                            return Err(Error::Config(format!(
+                                "AO3I_IMAGE_CACHE expects on or off, got {other:?}"
+                            )));
+                        }
+                    };
+                }
+                "IMAGE_ALLOW_LOCAL" => {
+                    image_allow_local = parse_bool("AO3I_IMAGE_ALLOW_LOCAL", &value)?;
+                }
                 // Unknown AO3I_* keys are ignored: forward compatibility.
                 _ => {}
             }
@@ -273,6 +296,8 @@ impl Config {
             http_log_retention,
             translation_enabled,
             translation_allow_remote,
+            image_cache_enabled,
+            image_allow_local,
             solver,
         })
     }
@@ -422,6 +447,11 @@ mod tests {
             "translation is allowed, but preferences start disabled"
         );
         assert!(!c.translation_allow_remote);
+        assert!(c.image_cache_enabled, "image caching is on by default");
+        assert!(
+            !c.image_allow_local,
+            "the image SSRF guard must be on by default"
+        );
         assert!(c.user_agent.starts_with("AO3Instance/"));
     }
 
@@ -603,6 +633,22 @@ mod tests {
             ]),
             Err(Error::Config(_))
         ));
+    }
+
+    #[test]
+    fn image_cache_knobs_are_strict() {
+        assert!(!cfg(&[("AO3I_IMAGE_CACHE", "off")]).image_cache_enabled);
+        assert!(cfg(&[("AO3I_IMAGE_CACHE", "on")]).image_cache_enabled);
+        assert!(cfg(&[("AO3I_IMAGE_CACHE", "auto")]).image_cache_enabled);
+        assert!(matches!(
+            Config::from_pairs([
+                ("XDG_CONFIG_HOME", "/tmp/x-dir"),
+                ("AO3I_IMAGE_CACHE", "maybe"),
+            ]),
+            Err(Error::Config(_))
+        ));
+        assert!(cfg(&[("AO3I_IMAGE_ALLOW_LOCAL", "1")]).image_allow_local);
+        assert!(!cfg(&[("AO3I_IMAGE_ALLOW_LOCAL", "0")]).image_allow_local);
     }
 
     #[test]

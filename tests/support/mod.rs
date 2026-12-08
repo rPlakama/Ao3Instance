@@ -41,7 +41,7 @@ impl Request {
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Vec<u8>,
     /// Artificial latency, so timeout handling can be exercised deterministically.
     pub delay: Option<Duration>,
 }
@@ -67,6 +67,12 @@ impl Response {
     }
 
     pub fn with_body(mut self, body: impl Into<String>) -> Self {
+        self.body = body.into().into_bytes();
+        self
+    }
+
+    /// Binary body (images and other non-UTF-8 responses).
+    pub fn with_body_bytes(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = body.into();
         self
     }
@@ -111,6 +117,64 @@ pub async fn serve(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 pub mod harness;
+
+/// `application/x-www-form-urlencoded` body from ordered pairs (the browser
+/// form encoding the reader posts).
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                ao3instance::ao3::parse::percent_encode(
+                    key,
+                    ao3instance::ao3::parse::SpaceMode::Plus
+                ),
+                ao3instance::ao3::parse::percent_encode(
+                    value,
+                    ao3instance::ao3::parse::SpaceMode::Plus
+                )
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Reads the stored entries of a ZIP archive written by the EPUB packager.
+///
+/// Every entry the app emits is stored (method 0), so a sequential local-header
+/// walk is enough; this is intentionally dumb and independent of the writer.
+pub fn zip_entries(archive: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut entries = Vec::new();
+    let mut at = 0;
+    while at + 30 <= archive.len() {
+        let signature = u32::from_le_bytes([
+            archive[at],
+            archive[at + 1],
+            archive[at + 2],
+            archive[at + 3],
+        ]);
+        if signature != 0x0403_4b50 {
+            break;
+        }
+        let method = u16::from_le_bytes([archive[at + 8], archive[at + 9]]);
+        assert_eq!(method, 0, "EPUB entries are stored");
+        let compressed = u32::from_le_bytes([
+            archive[at + 18],
+            archive[at + 19],
+            archive[at + 20],
+            archive[at + 21],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([archive[at + 26], archive[at + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([archive[at + 28], archive[at + 29]]) as usize;
+        let name = String::from_utf8(archive[at + 30..at + 30 + name_len].to_vec())
+            .expect("ZIP entry name is UTF-8");
+        let data_start = at + 30 + name_len + extra_len;
+        entries.push((name, archive[data_start..data_start + compressed].to_vec()));
+        at = data_start + compressed;
+    }
+    entries
+}
 
 type Routes = HashMap<String, Vec<Response>>;
 
@@ -328,7 +392,7 @@ fn write_response(stream: &mut TcpStream, response: &Response) -> std::io::Resul
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(response.body.as_bytes())?;
+    stream.write_all(&response.body)?;
     stream.flush()
 }
 

@@ -236,13 +236,15 @@ POST (`otwarchive/app/controllers/muted/users_controller.rb:75-79`).
 | T2 | CSRF against us | malicious page posts to our routes | CSRF token + Origin check + SameSite; confirmation for public actions |
 | T3 | Session theft | cookie exfiltration | HttpOnly/Secure; short local session; AO3 jar encrypted and never exposed |
 | T4 | Secret leakage | logs, errors, JSON, traces | `Secret<T>` redaction; typed errors; serialization test |
-| T5 | SSRF | user-supplied URL fetched by the server | AO3 is fetched only at fixed path shapes on the configured upstream. Translation is the one operator/user-configured egress: scheme/host/port validated, credentials/query/fragment refused, redirects not followed, loopback-only for local engines unless `AO3I_TRANSLATION_ALLOW_REMOTE`, HTTPS required for a remote host. No other arbitrary URL fetch exists. |
+| T5 | SSRF | user-supplied URL fetched by the server | AO3 is fetched only at fixed path shapes on the configured upstream. Two controlled egress paths exist. Translation: scheme/host/port validated, credentials/query/fragment refused, redirects not followed, loopback-only for local engines unless `AO3I_TRANSLATION_ALLOW_REMOTE`, HTTPS required for a remote host. Image caching: http/https only, no userinfo, remote hosts only on 80/443, hostname resolved first and every address must be public (loopback, RFC 1918, link-local, CGNAT, documentation, benchmarking and reserved ranges refused), the connection is pinned to the validated address, redirects (max 3) are re-validated hop by hop, bodies are capped at 8 MiB and must sniff as PNG/JPEG/GIF/WebP, and `AO3I_IMAGE_CACHE=off` disables the path. `AO3I_IMAGE_ALLOW_LOCAL` is a test-only escape hatch. |
 | T6 | Replay / duplicate writes | retries, double clicks, reload | idempotency classes; intent log; server-unique mapping; no auto-retry for comments |
 | T7 | Abuse complaint / ban | bulk or repetitive posting | §9 rates, no batch, confirmation, kill switch, audit log |
 | T8 | Upstream drift | AO3 changes forms/routes | fixtures + route gate + `UpstreamChanged` outcome; disable rather than guess |
 | T9 | Supply chain | malicious crate | `cargo deny`, lockfile, dependency rule |
 | T10 | Local file exposure | other users on the host | `0600` key file, owner-only data dir (created `0700`; an existing one must be owner-owned and not group/world writable), owner checks (S5) |
 | T11 | Work-text egress to a translation provider | user enables an inference engine | off by default; local preset is the default; explicit `POST` to translate; per-host consent checkbox; `AO3I_TRANSLATION=off` kill switch; no AO3 cookies/CSRF on the translation client; provider errors redacted and truncated; API key encrypted with a purpose AAD and never rendered |
+| T12 | Local file writes outside the data directory | the EPUB library folder is chosen in Preferences | off by default; absolute path only (the filesystem root is refused); author-controlled titles are sanitized to one safe path component, so a work title cannot traverse or inject separators; files are written only under `<root>/<work name>/<work name>-chapter-<n>.epub`; no upstream fetch or background work; atomic temp+rename writes; failures logged, never fatal |
+| T13 | Third-party egress and privacy through cached images | author-embedded `<img>` URLs | fetched only for a work the user cached, after the reader response, one at a time with the request spacing; a separate HTTP client with no cookie store, so AO3 cookies/CSRF/identity never reach an image host; honest UA and the AO3 work URL as `Referer`; public hosts only; 50 images / 8 MiB each / 32 MiB per work caps; failures logged by cache key (URL hash), not the raw URL; `AO3I_IMAGE_CACHE=off` kill switch |
 
 ---
 
@@ -253,6 +255,8 @@ POST (`otwarchive/app/controllers/muted/users_controller.rb:75-79`).
 - [ ] New write path has a confirmation step and a `Killed`/`WriteDisabled` check.
 - [ ] New upstream call goes through the gateway and the governor.
 - [ ] New egress path is opt-in, covered in the threat model, and never carries an AO3 cookie, CSRF token or session header.
+- [ ] New local file write is opt-in, stays under a configured root, and never builds a path component from untrusted text without sanitizing it.
+- [ ] New image/fetch egress validates public hosts and ports, carries no AO3 cookie, has a size cap, and stores only sniffed image bytes.
 - [ ] New parse site has a fixture and an outcome classifier.
 - [ ] No `unwrap` on a request path; no `allow` without a reason.
 - [ ] Tests cover the failure modes in `ao3-write-api.md` §6, not just the happy path.
